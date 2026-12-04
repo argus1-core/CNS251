@@ -77,6 +77,7 @@ export default function LiveRoomPage() {
   const [chatInput, setChatInput] = useState("");
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
+  const [mediaError, setMediaError] = useState<string | null>(null);
 
   // Timer & Call Time Off States
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -498,9 +499,34 @@ export default function LiveRoomPage() {
     };
   }, [joined, isHost, meetingId, userName, syncHostTracksToPeer]);
 
-  // 7. Media Controls
+  // 7. Sync local video elements whenever screenOn or camOn changes
+  useEffect(() => {
+    if (!isHost) return;
+    if (mainVideoRef.current) {
+      const primary = localScreenStreamRef.current || localCamStreamRef.current;
+      if (mainVideoRef.current.srcObject !== primary) {
+        mainVideoRef.current.srcObject = primary;
+      }
+      if (primary) {
+        mainVideoRef.current.play().catch(() => {});
+      }
+    }
+    if (pipVideoRef.current && screenOn && camOn && localCamStreamRef.current) {
+      if (pipVideoRef.current.srcObject !== localCamStreamRef.current) {
+        pipVideoRef.current.srcObject = localCamStreamRef.current;
+      }
+      pipVideoRef.current.play().catch(() => {});
+    }
+  }, [isHost, screenOn, camOn]);
+
+  // 8. Media Controls
   const toggleMic = async () => {
+    setMediaError(null);
     if (!micOn) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMediaError("Browser-kan ma taageero makarafoonka. Fadlan ku fur Google Chrome ama Edge.");
+        return;
+      }
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -517,20 +543,27 @@ export default function LiveRoomPage() {
           const pc = pcsRef.current.get("host");
           if (pc && channelRef.current) {
             stream.getAudioTracks().forEach((t) => pc.addTrack(t, stream));
-            // Re-request offer from host or let host hear
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
             channelRef.current.send({
               type: "broadcast",
               event: "webrtc-signal",
               payload: {
-                type: "student-join",
+                type: "offer",
                 to: "host",
                 from: peerIdRef.current,
+                sdp: offer,
               },
             });
           }
         }
-      } catch {
-        alert("Fadlan oggolow makarafoonka (Microphone permission).");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        setMediaError(
+          msg.includes("Permission") || msg.includes("NotAllowed")
+            ? "Fadlan oggolow makarafoonka (Microphone permission) geeska sare ee browser-ka."
+            : "Makarafoon lama helin ama browser-kan ma oggola. Ku fur Chrome/Edge."
+        );
       }
     } else {
       localMicStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -542,28 +575,35 @@ export default function LiveRoomPage() {
 
   const toggleCamera = async () => {
     if (!isHost) return;
+    setMediaError(null);
     if (!camOn) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMediaError("Browser-kan ma taageero kamaradda. Fadlan ku fur Google Chrome ama Edge.");
+        return;
+      }
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 } },
-        });
-        localCamStreamRef.current = stream;
-        if (!screenOn && mainVideoRef.current) {
-          mainVideoRef.current.srcObject = stream;
-        } else if (pipVideoRef.current) {
-          pipVideoRef.current.srcObject = stream;
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true });
         }
+        localCamStreamRef.current = stream;
         setCamOn(true);
         await renegotiateAllPeers();
-      } catch {
-        alert("Fadlan oggolow kamaradda (Camera permission).");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        setMediaError(
+          msg.includes("Permission") || msg.includes("NotAllowed")
+            ? "Fadlan oggolow kamaradda (Camera permission) geeska sare ee browser-ka."
+            : "Kamarad lama helin ama browser-kan ma oggola. Ku fur Chrome/Edge."
+        );
       }
     } else {
       localCamStreamRef.current?.getTracks().forEach((t) => t.stop());
       localCamStreamRef.current = null;
-      if (!screenOn && mainVideoRef.current) {
-        mainVideoRef.current.srcObject = null;
-      }
       setCamOn(false);
       await renegotiateAllPeers();
     }
@@ -571,17 +611,33 @@ export default function LiveRoomPage() {
 
   const toggleScreenShare = async () => {
     if (!isHost) return;
+    setMediaError(null);
     if (!screenOn) {
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        setMediaError(
+          "Browser-kan gudihiisa lagama furi karo Screen Share. Fadlan link-ga ku fur Google Chrome ama Microsoft Edge!"
+        );
+        return;
+      }
       try {
-        // 4K Crisp Screen Share (No Glare / Detail Mode)
-        const stream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            width: { ideal: 3840, max: 3840 },
-            height: { ideal: 2160, max: 2160 },
-            frameRate: { ideal: 30, max: 60 },
-          },
-          audio: true,
-        });
+        // 4K Crisp Screen Share (No Glare / Detail Mode) with safe fallback
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: {
+              width: { ideal: 3840 },
+              height: { ideal: 2160 },
+              frameRate: { ideal: 30 },
+            },
+            audio: true,
+          });
+        } catch (firstErr) {
+          const name = firstErr instanceof Error ? firstErr.name : "";
+          if (name === "NotAllowedError" || name === "AbortError") {
+            throw firstErr;
+          }
+          stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        }
 
         const videoTrack = stream.getVideoTracks()[0];
         if (videoTrack) {
@@ -589,29 +645,27 @@ export default function LiveRoomPage() {
           videoTrack.onended = () => {
             localScreenStreamRef.current = null;
             setScreenOn(false);
-            if (mainVideoRef.current) {
-              mainVideoRef.current.srcObject = localCamStreamRef.current;
-            }
             renegotiateAllPeers();
           };
         }
 
         localScreenStreamRef.current = stream;
-        if (mainVideoRef.current) {
-          mainVideoRef.current.srcObject = stream;
-        }
         setScreenOn(true);
         await renegotiateAllPeers();
-      } catch {
-        // User cancelled screen picker
+      } catch (err) {
+        const name = err instanceof Error ? err.name : "";
+        if (name !== "AbortError") {
+          setMediaError(
+            name === "NotAllowedError"
+              ? "Screen Share waa la diiday ama browser-kan gudihiisa ma oggola. Ku fur Google Chrome ama Edge!"
+              : "Screen Share lama furi karin browser-kan gudihiisa — ku fur Google Chrome ama Edge."
+          );
+        }
       }
     } else {
       localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
       localScreenStreamRef.current = null;
       setScreenOn(false);
-      if (mainVideoRef.current) {
-        mainVideoRef.current.srcObject = localCamStreamRef.current;
-      }
       await renegotiateAllPeers();
     }
   };
@@ -827,6 +881,23 @@ export default function LiveRoomPage() {
               Xir hadda
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Media / Permission Error Banner */}
+      {mediaError && (
+        <div className="flex items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+            <span>{mediaError}</span>
+          </div>
+          <button
+            onClick={() => setMediaError(null)}
+            className="text-amber-300 hover:text-white cursor-pointer"
+            aria-label="Xir digniinta"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
 
