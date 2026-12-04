@@ -25,6 +25,7 @@ import {
 } from "@/types/database";
 import SupabaseSetupBanner from "@/components/SupabaseSetupBanner";
 import Brand, { BrandMark } from "@/components/Brand";
+import { NavLinks } from "@/components/SiteNav";
 
 export default function AdminDashboardPage() {
   const [authenticated, setAuthenticated] = useState(false);
@@ -87,12 +88,7 @@ export default function AdminDashboardPage() {
     if (aRes.data) setAnnouncements(aRes.data);
   }, []);
 
-  useEffect(() => {
-    if (sessionStorage.getItem("cn251_admin_auth") === "true") {
-      setAuthenticated(true);
-      loadAll();
-    }
-  }, [loadAll]);
+  // Always require Admin PIN when opening or refreshing /admin
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -320,6 +316,7 @@ export default function AdminDashboardPage() {
           <Brand name={settings?.app_name || "Fasalka Live"} sub="Admin" />
 
           <div className="flex items-center gap-2">
+            <NavLinks exclude={["/admin"]} />
             <button
               onClick={toggleMaintenance}
               className={`btn btn-sm ${
@@ -488,7 +485,57 @@ export default function AdminDashboardPage() {
             </button>
           </form>
 
-          <div className="overflow-x-auto">
+          {/* Phone: stacked teacher rows */}
+          <ul className="divide-y divide-line md:hidden">
+            {teachers.map((t) => (
+              <li key={t.id} className="px-5 py-4">
+                {editingId === t.id ? (
+                  <div className="space-y-2.5">
+                    <input value={editName} onChange={(e) => setEditName(e.target.value)} placeholder="Magaca" className="field" />
+                    <input value={editSubject} onChange={(e) => setEditSubject(e.target.value)} placeholder="Maadada" className="field" />
+                    <input value={editPin} onChange={(e) => setEditPin(e.target.value)} placeholder="PIN" className="field font-mono" />
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button onClick={() => setEditingId(null)} className="btn btn-secondary btn-sm">
+                        <X className="h-3.5 w-3.5" /> Jooji
+                      </button>
+                      <button onClick={() => saveEditTeacher(t.id)} className="btn btn-primary btn-sm">
+                        <Check className="h-3.5 w-3.5" /> Kaydi
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-ink">{t.name}</p>
+                      <p className="truncate text-xs text-ink-3">{t.subject}</p>
+                      <div className="mt-2 flex items-center gap-2">
+                        <span className="rounded-md border border-line-strong bg-canvas px-1.5 py-0.5 font-mono text-xs text-ink-2">
+                          PIN {t.pin}
+                        </span>
+                        <button
+                          onClick={() => toggleTeacherActive(t)}
+                          className={`chip cursor-pointer py-0.5 ${t.is_active ? "text-ok" : "text-ink-3"}`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full ${t.is_active ? "bg-ok" : "bg-ink-3"}`} />
+                          {t.is_active ? "Shaqaynaya" : "Xiran"}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button onClick={() => startEditTeacher(t)} className="icon-btn" title="Wax ka beddel">
+                        <Pencil className="h-4 w-4" />
+                      </button>
+                      <button onClick={() => deleteTeacher(t.id)} className="icon-btn hover:text-[#ff8b82]" title="Ka saar">
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+
+          <div className="hidden overflow-x-auto md:block">
             <table className="w-full text-left text-sm">
               <thead className="table-head">
                 <tr>

@@ -146,7 +146,7 @@ export default function InstallPrompt() {
 
   if (justInstalled) {
     return (
-      <div className="pointer-events-none fixed inset-x-0 bottom-6 z-[60] flex justify-center px-4">
+      <div className="pointer-events-none fixed inset-x-0 bottom-24 z-[60] md:bottom-6 flex justify-center px-4">
         <div className="animate-fade-up flex items-center gap-3 rounded-xl border border-line-strong bg-surface-2 px-4 py-3 text-sm text-ink shadow-[0_12px_40px_-12px_rgb(0_0_0/0.8)]">
           <span className="flex h-6 w-6 items-center justify-center rounded-full bg-ok/15 text-ok">
             <Check className="h-3.5 w-3.5" />

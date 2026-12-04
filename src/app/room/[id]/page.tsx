@@ -757,7 +757,7 @@ export default function LiveRoomPage() {
     "btn h-11 rounded-xl px-3.5 text-[13px] sm:px-4";
 
   return (
-    <div className="flex h-[100dvh] flex-col overflow-hidden bg-canvas text-ink">
+    <div className="room-shell flex h-[100dvh] flex-col overflow-hidden bg-canvas text-ink">
       {/* Hidden audio element for student to hear teacher */}
       {!isHost && <audio ref={remoteAudioRef} autoPlay playsInline />}
 
@@ -831,7 +831,7 @@ export default function LiveRoomPage() {
       )}
 
       {/* Main Content Area */}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="relative flex flex-1 overflow-hidden">
         {/* Video Stage */}
         <div
           ref={stageRef}
@@ -898,7 +898,7 @@ export default function LiveRoomPage() {
 
         {/* Side Panel: Chat or Participants */}
         {(showChat || showParticipants) && (
-          <aside className="absolute inset-y-14 right-0 z-20 flex w-full max-w-[340px] flex-col border-l border-line bg-surface sm:static sm:w-80">
+          <aside className="animate-fade-up absolute inset-0 z-20 flex flex-col bg-surface sm:static sm:w-80 sm:animate-none sm:border-l sm:border-line">
             <div className="flex h-12 items-center justify-between border-b border-line px-4">
               <h3 className="text-sm font-semibold text-ink">
                 {showChat ? "Chat" : `Ka qaybgalayaasha · ${participants.length}`}

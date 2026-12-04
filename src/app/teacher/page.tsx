@@ -19,6 +19,7 @@ import { AppSettings, Meeting, Teacher } from "@/types/database";
 import MaintenanceScreen from "@/components/MaintenanceScreen";
 import SupabaseSetupBanner from "@/components/SupabaseSetupBanner";
 import Brand, { BrandMark } from "@/components/Brand";
+import { NavLinks } from "@/components/SiteNav";
 
 export default function TeacherPortalPage() {
   const router = useRouter();
@@ -67,14 +68,9 @@ export default function TeacherPortalPage() {
         .eq("id", 1)
         .single();
       if (sData) setSettings(sData);
-
-      const savedId = sessionStorage.getItem("cn251_teacher_id");
-      if (savedId) {
-        await loadTeacherData(savedId);
-      }
     };
     checkInitial();
-  }, [loadTeacherData]);
+  }, []);
 
   const handlePinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -247,7 +243,8 @@ export default function TeacherPortalPage() {
           <Brand name={settings?.app_name || "Fasalka Live"} sub="Macalin" />
 
           <div className="flex items-center gap-3">
-            <div className="hidden text-right leading-tight sm:block">
+            <NavLinks exclude={["/teacher", "/admin"]} />
+            <div className="hidden text-right leading-tight lg:block">
               <p className="text-sm font-medium text-ink">{teacher.name}</p>
               <p className="text-xs text-ink-3">{teacher.subject}</p>
             </div>
@@ -343,7 +340,40 @@ export default function TeacherPortalPage() {
               Weli cashar live ah maadan bilaabin.
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+            {/* Phone: stacked rows */}
+            <ul className="divide-y divide-line md:hidden">
+              {meetings.map((m) => (
+                <li key={m.id} className="px-5 py-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <p className="text-sm font-medium text-ink">{m.title}</p>
+                    {m.is_live ? (
+                      <span className="live-badge shrink-0">
+                        <span className="live-dot" />
+                        Live
+                      </span>
+                    ) : (
+                      <span className="chip shrink-0 py-0.5">Dhammaaday</span>
+                    )}
+                  </div>
+                  <p className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-3">
+                    <span>
+                      {new Date(m.started_at).toLocaleString("so-SO", {
+                        dateStyle: "medium",
+                        timeStyle: "short",
+                      })}
+                    </span>
+                    <span>
+                      <span className="font-mono text-ink-2">{m.duration_minutes}</span> daq
+                    </span>
+                    <span>
+                      <span className="font-mono text-ink-2">{m.is_live ? m.current_viewers : m.peak_viewers}</span> arday
+                    </span>
+                  </p>
+                </li>
+              ))}
+            </ul>
+            <div className="hidden overflow-x-auto md:block">
               <table className="w-full text-left text-sm">
                 <thead className="table-head">
                   <tr>
@@ -386,6 +416,7 @@ export default function TeacherPortalPage() {
                 </tbody>
               </table>
             </div>
+            </>
           )}
         </section>
       </main>

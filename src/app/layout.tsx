@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import InstallPrompt from "@/components/InstallPrompt";
+import { MobileTabBar } from "@/components/SiteNav";
 
 const geist = Geist({
   subsets: ["latin"],
@@ -50,7 +51,10 @@ export default function RootLayout({
   return (
     <html lang="so" className={`dark ${geist.variable} ${geistMono.variable}`}>
       <body className="min-h-screen bg-canvas text-ink">
-        {children}
+        <div className="pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0 [&:has(.room-shell)]:pb-0">
+          {children}
+        </div>
+        <MobileTabBar />
         <InstallPrompt />
       </body>
     </html>
