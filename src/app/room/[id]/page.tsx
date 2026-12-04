@@ -78,6 +78,7 @@ export default function LiveRoomPage() {
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [showSelfPreview, setShowSelfPreview] = useState(false);
 
   // Timer & Call Time Off States
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -914,11 +915,42 @@ export default function LiveRoomPage() {
             playsInline
             muted={isHost}
             className={`crisp-screen-video h-full w-full rounded-xl border border-line bg-black object-contain ${
-              (isHost && (screenOn || camOn)) || (!isHost && hasRemoteVideo)
+              (isHost && ((screenOn && showSelfPreview) || (!screenOn && camOn))) ||
+              (!isHost && hasRemoteVideo)
                 ? "block"
                 : "hidden"
             }`}
           />
+
+          {/* Host Screen-Sharing Active Card (prevents infinite mirror tunnel) */}
+          {isHost && screenOn && !showSelfPreview && (
+            <div className="animate-fade-up flex max-w-md flex-col items-center rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-8 text-center">
+              <span className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-400">
+                <MonitorUp className="h-7 w-7" />
+              </span>
+              <h2 className="text-base font-semibold tracking-tight text-ink">
+                Shaashaddaada 4K waa la wadaagayaa
+              </h2>
+              <p className="mt-1.5 text-sm text-ink-2">
+                Ardayda oo dhan waxay hadda si nadiif ah u arkayaan shaashaddaada. Waxaad furi kartaa casharkaaga (PDF, Slide, Code) — muraayad dib u soo noqonaysa ma jirto.
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  onClick={toggleScreenShare}
+                  className="btn btn-danger btn-sm"
+                >
+                  <MonitorOff className="h-4 w-4" />
+                  Jooji Screen Share
+                </button>
+                <button
+                  onClick={() => setShowSelfPreview(true)}
+                  className="btn btn-secondary btn-sm"
+                >
+                  Eeg Preview
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Waiting placeholder when no video/screen is shared yet */}
           {((isHost && !screenOn && !camOn) || (!isHost && !hasRemoteVideo)) && (
