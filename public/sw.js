@@ -1,8 +1,8 @@
 /* Fasalka Live — service worker
    Keeps the app installable and gives a graceful offline screen.
    Live data (Supabase, WebRTC) is never cached. */
-const CACHE = "fasalka-shell-v1";
-const SHELL = ["/", "/pwa-icon/192", "/pwa-icon/512"];
+const CACHE = "cns251-shell-v2";
+const SHELL = ["/", "/pwa-icon/192?v=2", "/pwa-icon/512?v=2"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

@@ -47,7 +47,7 @@ export async function GET(
     {
       width: size,
       height: size,
-      headers: { "Cache-Control": "public, max-age=604800, immutable" },
+      headers: { "Cache-Control": "public, max-age=3600, must-revalidate" },
     }
   );
 }
