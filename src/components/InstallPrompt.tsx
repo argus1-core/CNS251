@@ -191,7 +191,7 @@ export default function InstallPrompt() {
                 <div>
                   <p className="eyebrow mb-1">App-ka rasmiga ah</p>
                   <h2 id="install-title" className="text-xl font-semibold tracking-tight text-ink">
-                    Soo dagso Fasalka Live
+                    Soo dagso CNS251
                   </h2>
                 </div>
               </div>
@@ -270,7 +270,7 @@ function Guide({
           ]
         : [
             { icon: <Download className="h-4 w-4" />, text: <>Riix astaanta <b className="text-ink">Install</b> ee ku taal address bar-ka (Chrome / Edge).</> },
-            { icon: <MoreVertical className="h-4 w-4" />, text: <>Ama fur menu-ga <b className="text-ink">⋮</b> → <b className="text-ink">Install Fasalka Live</b>.</> },
+            { icon: <MoreVertical className="h-4 w-4" />, text: <>Ama fur menu-ga <b className="text-ink">⋮</b> → <b className="text-ink">Install CNS251</b>.</> },
             { icon: <Check className="h-4 w-4" />, text: <>Xaqiiji — app-ku wuxuu ka furmi doonaa daaqad gaar ah.</> },
           ];
 

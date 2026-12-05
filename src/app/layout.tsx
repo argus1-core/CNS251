@@ -17,14 +17,14 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Fasalka Live | Casharada & Dib u Eegista",
+  title: "CNS251 | Casharada & Dib u Eegista",
   description:
     "Casharada live-ka ah ee ardayda iyo macalimiinta — screen share tayo sare leh, chat, iyo dib u eegis.",
-  applicationName: "Fasalka Live",
+  applicationName: "CNS251",
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
-    title: "Fasalka Live",
+    title: "CNS251",
     statusBarStyle: "black-translucent",
   },
   icons: {

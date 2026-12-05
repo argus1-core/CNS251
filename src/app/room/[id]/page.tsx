@@ -79,6 +79,7 @@ export default function LiveRoomPage() {
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
 
   // Timer & Call Time Off States
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -91,6 +92,7 @@ export default function LiveRoomPage() {
   const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const remoteAudioStreamRef = useRef<MediaStream | null>(null);
 
   const peerIdRef = useRef<string>(
     typeof crypto !== "undefined" && crypto.randomUUID
@@ -359,23 +361,42 @@ export default function LiveRoomPage() {
 
       pc.ontrack = (event) => {
         const [stream] = event.streams;
-        if (!stream) return;
 
         if (!isHost) {
           // Student receives teacher's 4K screen or camera
           if (event.track.kind === "video" && mainVideoRef.current) {
-            mainVideoRef.current.srcObject = stream;
+            mainVideoRef.current.srcObject = stream || new MediaStream([event.track]);
+            mainVideoRef.current.play().catch(() => {});
             setHasRemoteVideo(true);
           }
-          if (event.track.kind === "audio" && remoteAudioRef.current) {
-            remoteAudioRef.current.srcObject = stream;
+          if (event.track.kind === "audio") {
+            if (!remoteAudioStreamRef.current) {
+              remoteAudioStreamRef.current = new MediaStream();
+            }
+            // Remove ended audio tracks before adding new one
+            remoteAudioStreamRef.current.getAudioTracks().forEach((t) => {
+              if (t.readyState === "ended" || t.id === event.track.id) {
+                remoteAudioStreamRef.current?.removeTrack(t);
+              }
+            });
+            remoteAudioStreamRef.current.addTrack(event.track);
+            if (remoteAudioRef.current) {
+              remoteAudioRef.current.srcObject = remoteAudioStreamRef.current;
+              remoteAudioRef.current.muted = false;
+              remoteAudioRef.current.volume = 1;
+              remoteAudioRef.current
+                .play()
+                .then(() => setAudioBlocked(false))
+                .catch(() => setAudioBlocked(true));
+            }
           }
         } else {
           // Teacher receives student mic audio
           if (event.track.kind === "audio") {
             const audioEl = new Audio();
-            audioEl.srcObject = stream;
+            audioEl.srcObject = stream || new MediaStream([event.track]);
             audioEl.autoplay = true;
+            audioEl.play().catch(() => {});
           }
         }
       };
@@ -403,11 +424,12 @@ export default function LiveRoomPage() {
             sdp: offer,
           },
         });
-      } else if (payload.type === "offer" && !isHost) {
-        let pc = pcsRef.current.get("host");
-        if (!pc) pc = createPeerConnection("host");
+      } else if (payload.type === "offer") {
+        const fromId = payload.from as string;
+        let pc = pcsRef.current.get(fromId);
+        if (!pc) pc = createPeerConnection(fromId);
         await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-        if (localMicStreamRef.current) {
+        if (!isHost && localMicStreamRef.current) {
           localMicStreamRef.current.getAudioTracks().forEach((t) => {
             const alreadyAdded = pc!
               .getSenders()
@@ -422,12 +444,12 @@ export default function LiveRoomPage() {
           event: "webrtc-signal",
           payload: {
             type: "answer",
-            to: "host",
+            to: fromId,
             from: myPeerId,
             sdp: answer,
           },
         });
-      } else if (payload.type === "answer" && isHost) {
+      } else if (payload.type === "answer") {
         const pc = pcsRef.current.get(payload.from);
         if (pc) {
           await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
@@ -500,11 +522,14 @@ export default function LiveRoomPage() {
     };
   }, [joined, isHost, meetingId, userName, syncHostTracksToPeer]);
 
-  // 7. Sync local video elements whenever screenOn or camOn changes
+  // 7. Sync local video elements whenever screenOn, camOn, or showSelfPreview changes
   useEffect(() => {
     if (!isHost) return;
     if (mainVideoRef.current) {
-      const primary = localScreenStreamRef.current || localCamStreamRef.current;
+      const shouldShowMain = (screenOn && showSelfPreview) || (!screenOn && camOn);
+      const primary = shouldShowMain
+        ? localScreenStreamRef.current || localCamStreamRef.current
+        : null;
       if (mainVideoRef.current.srcObject !== primary) {
         mainVideoRef.current.srcObject = primary;
       }
@@ -518,7 +543,7 @@ export default function LiveRoomPage() {
       }
       pipVideoRef.current.play().catch(() => {});
     }
-  }, [isHost, screenOn, camOn]);
+  }, [isHost, screenOn, camOn, showSelfPreview]);
 
   // 8. Media Controls
   const toggleMic = async () => {
@@ -898,6 +923,28 @@ export default function LiveRoomPage() {
             aria-label="Xir digniinta"
           >
             <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Student Audio Unblock Banner (if browser blocked autoplay) */}
+      {!isHost && audioBlocked && (
+        <div className="flex items-center justify-between gap-3 border-b border-blue-500/40 bg-blue-500/15 px-4 py-2 text-xs text-blue-100">
+          <span>Browser-ka ayaa xiray codka macalinka. Riix badhanka si aad u maqasho:</span>
+          <button
+            onClick={() => {
+              if (remoteAudioRef.current) {
+                remoteAudioRef.current.muted = false;
+                remoteAudioRef.current.volume = 1;
+                remoteAudioRef.current
+                  .play()
+                  .then(() => setAudioBlocked(false))
+                  .catch(() => {});
+              }
+            }}
+            className="btn btn-primary btn-sm"
+          >
+            Fur Codka Macalinka
           </button>
         </div>
       )}

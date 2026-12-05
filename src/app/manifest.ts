@@ -3,8 +3,8 @@ import type { MetadataRoute } from "next";
 export default function manifest(): MetadataRoute.Manifest {
   return {
     id: "/",
-    name: "Fasalka Live (CN251)",
-    short_name: "Fasalka Live",
+    name: "CNS251",
+    short_name: "CNS251",
     description:
       "Casharada live-ka ah ee ardayda iyo macalimiinta — screen share tayo sare leh, chat, iyo dib u eegis.",
     start_url: "/?source=app",
