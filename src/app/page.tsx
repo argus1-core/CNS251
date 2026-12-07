@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import {
-  Users,
+  Eye,
   Clock,
   ArrowUpRight,
   Radio,
@@ -177,7 +177,7 @@ export default function StudentHomePage() {
         <section className="mb-14">
           <SectionHeader
             title="Hadda socda"
-            hint="Riix si aad isla markiiba ugu biirto"
+            hint="Riix si aad isla markiiba u daawato — magac looma baahna"
             icon={<Radio className="h-4 w-4" />}
           />
 
@@ -188,46 +188,57 @@ export default function StudentHomePage() {
               ))}
             </div>
           ) : liveMeetings.length > 0 ? (
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
               {liveMeetings.map((meeting, i) => (
                 <Link
                   key={meeting.id}
                   href={`/room/${meeting.id}`}
                   style={{ animationDelay: `${i * 60}ms` }}
-                  className="card group relative flex flex-col p-5 transition-colors hover:border-line-strong hover:bg-surface-2 animate-fade-up sm:p-6"
+                  className="group flex flex-col animate-fade-up"
                 >
-                  <div className="mb-5 flex items-center justify-between">
-                    <span className="live-badge">
-                      <span className="live-dot" />
+                  {/* Stream thumbnail */}
+                  <div className="relative aspect-video overflow-hidden rounded-xl border border-line bg-surface transition-[transform,border-color] duration-200 group-hover:-translate-y-1 group-hover:border-live/60">
+                    <div
+                      className="absolute inset-0 opacity-90"
+                      style={{ background: thumbGradient(meeting.subject) }}
+                    />
+                    <div className="grid-backdrop absolute inset-0 opacity-60" />
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <span className="flex h-14 w-14 items-center justify-center rounded-2xl border border-white/15 bg-black/30 text-white/90 backdrop-blur-sm transition-transform duration-200 group-hover:scale-110">
+                        <MonitorPlay className="h-6 w-6" />
+                      </span>
+                    </div>
+                    <span className="absolute left-2.5 top-2.5 rounded-md bg-live px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-white">
                       Live
                     </span>
-                    <div className="flex items-center gap-4 text-xs text-ink-3">
-                      <span className="flex items-center gap-1.5">
-                        <Users className="h-3.5 w-3.5" />
-                        <span className="font-mono text-ink-2">{meeting.current_viewers}</span>
-                      </span>
-                      <span className="flex items-center gap-1.5">
-                        <Clock className="h-3.5 w-3.5" />
-                        <span className="text-ink-2">{formatElapsed(meeting.started_at)}</span>
-                      </span>
-                    </div>
+                    <span className="absolute bottom-2.5 left-2.5 flex items-center gap-1 rounded-md bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur">
+                      <Eye className="h-3 w-3" />
+                      <span className="font-mono">{meeting.current_viewers}</span> daawade
+                    </span>
+                    <span className="absolute bottom-2.5 right-2.5 flex items-center gap-1 rounded-md bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur">
+                      <Clock className="h-3 w-3" />
+                      {formatElapsed(meeting.started_at)}
+                    </span>
+                    <span className="absolute inset-x-0 bottom-0 flex translate-y-full items-center justify-center gap-1.5 bg-black/70 py-2 text-xs font-semibold text-white backdrop-blur transition-transform duration-200 group-hover:translate-y-0">
+                      Daawo hadda
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </span>
                   </div>
 
-                  <p className="eyebrow mb-1.5 text-accent-ink">{meeting.subject}</p>
-                  <h3 className="text-lg font-semibold tracking-tight text-ink">{meeting.title}</h3>
-
-                  <div className="mt-6 flex items-center justify-between border-t border-line pt-4">
-                    <div className="flex items-center gap-2.5">
-                      <Avatar name={meeting.teacher_name} />
-                      <div className="leading-tight">
-                        <p className="text-sm font-medium text-ink">{meeting.teacher_name}</p>
-                        <p className="text-xs text-ink-3">Macalinka</p>
-                      </div>
-                    </div>
-                    <span className="btn btn-primary btn-sm">
-                      Ku biir
-                      <ArrowUpRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                  {/* Stream meta */}
+                  <div className="mt-3 flex gap-3">
+                    <span className="relative shrink-0">
+                      <Avatar name={meeting.teacher_name} live />
                     </span>
+                    <div className="min-w-0 leading-tight">
+                      <h3 className="truncate text-[15px] font-semibold text-ink group-hover:text-white">
+                        {meeting.title}
+                      </h3>
+                      <p className="mt-0.5 truncate text-sm text-ink-2">{meeting.teacher_name}</p>
+                      <span className="mt-1.5 inline-block rounded-md bg-surface-3 px-2 py-0.5 text-[11px] font-medium text-ink-2">
+                        {meeting.subject}
+                      </span>
+                    </div>
                   </div>
                 </Link>
               ))}
@@ -345,7 +356,15 @@ function SectionHeader({
   );
 }
 
-function Avatar({ name }: { name: string }) {
+// Each subject gets its own stable thumbnail colour.
+function thumbGradient(seed: string) {
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
+  const hue = Math.abs(h) % 360;
+  return `linear-gradient(135deg, hsl(${hue} 55% 22%) 0%, hsl(${(hue + 40) % 360} 45% 12%) 60%, #0a0a0b 100%)`;
+}
+
+function Avatar({ name, live }: { name: string; live?: boolean }) {
   const initials = name
     .split(" ")
     .filter(Boolean)
@@ -353,7 +372,11 @@ function Avatar({ name }: { name: string }) {
     .map((p) => p[0]?.toUpperCase())
     .join("");
   return (
-    <span className="flex h-8 w-8 items-center justify-center rounded-full border border-line-strong bg-surface-3 text-[11px] font-semibold text-ink-2">
+    <span
+      className={`flex h-9 w-9 items-center justify-center rounded-full bg-surface-3 text-[11px] font-semibold text-ink-2 ${
+        live ? "border-2 border-live" : "border border-line-strong"
+      }`}
+    >
       {initials || "M"}
     </span>
   );

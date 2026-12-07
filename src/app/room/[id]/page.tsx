@@ -24,10 +24,13 @@ import {
   ArrowLeft,
   ArrowRight,
   X,
+  Eye,
+  Volume2,
+  PanelRightClose,
+  PanelRightOpen,
 } from "lucide-react";
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import { Meeting } from "@/types/database";
-import { BrandMark } from "@/components/Brand";
 
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
@@ -36,10 +39,29 @@ const ICE_SERVERS: RTCConfiguration = {
   ],
 };
 
+const REACTIONS = ["❤️", "🔥", "👏", "😂", "💯"];
+
+// Stable per-name colour, like stream chats do, so people are easy to follow.
+const NAME_COLORS = [
+  "#9dbbf7",
+  "#f7a59d",
+  "#8fdcaa",
+  "#f3d27a",
+  "#d3a8f5",
+  "#7fd8e0",
+  "#f5a8d4",
+  "#c4e17f",
+];
+function nameColor(name: string) {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
+  return NAME_COLORS[Math.abs(h) % NAME_COLORS.length];
+}
+
 interface ChatMsg {
   id: string;
   sender: string;
-  role: "teacher" | "student";
+  role: "teacher" | "student" | "system";
   text: string;
   time: string;
 }
@@ -49,7 +71,19 @@ interface Participant {
   name: string;
   role: "teacher" | "student";
   handRaised?: boolean;
+  guest?: boolean;
 }
+
+interface FloatingReaction {
+  id: string;
+  emoji: string;
+  x: number;
+}
+
+type PendingAction = "chat" | "hand" | "mic" | null;
+
+const nowTime = () =>
+  new Date().toLocaleTimeString("so-SO", { hour: "2-digit", minute: "2-digit" });
 
 export default function LiveRoomPage() {
   const params = useParams();
@@ -60,8 +94,12 @@ export default function LiveRoomPage() {
   const [loading, setLoading] = useState(true);
   const [isHost, setIsHost] = useState(false);
   const [userName, setUserName] = useState("");
+  // Everyone is connected as soon as the page loads (Kick-style): students
+  // watch as guests and only give a name when they want to take part.
   const [joined, setJoined] = useState(false);
   const [nameInput, setNameInput] = useState("");
+  const [showNameForm, setShowNameForm] = useState(false);
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null);
 
   // Media States
   const [micOn, setMicOn] = useState(false);
@@ -71,15 +109,17 @@ export default function LiveRoomPage() {
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Room UI States
-  const [showChat, setShowChat] = useState(false);
-  const [showParticipants, setShowParticipants] = useState(false);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [panelTab, setPanelTab] = useState<"chat" | "people">("chat");
   const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [unread, setUnread] = useState(0);
   const [chatInput, setChatInput] = useState("");
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
+  const [reactions, setReactions] = useState<FloatingReaction[]>([]);
 
   // Timer & Call Time Off States
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -93,6 +133,8 @@ export default function LiveRoomPage() {
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const remoteAudioStreamRef = useRef<MediaStream | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
 
   const peerIdRef = useRef<string>(
     typeof crypto !== "undefined" && crypto.randomUUID
@@ -100,11 +142,43 @@ export default function LiveRoomPage() {
       : Math.random().toString(36).slice(2)
   );
   const channelRef = useRef<ReturnType<ReturnType<typeof getSupabase>["channel"]> | null>(null);
+  const subscribedRef = useRef(false);
   const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const localCamStreamRef = useRef<MediaStream | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
   const localMicStreamRef = useRef<MediaStream | null>(null);
   const peakViewersRef = useRef<number>(0);
+  const userNameRef = useRef("");
+  const handRaisedRef = useRef(false);
+  const messagesRef = useRef<ChatMsg[]>([]);
+  const chatOpenRef = useRef(true);
+  const prevPresenceRef = useRef<Map<string, { name: string; hand: boolean }>>(new Map());
+  const firstSyncRef = useRef(true);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+  useEffect(() => {
+    chatOpenRef.current = chatOpen && panelTab === "chat";
+    if (chatOpenRef.current) setUnread(0);
+  }, [chatOpen, panelTab]);
+
+  const pushMessage = useCallback((msg: ChatMsg) => {
+    setMessages((prev) => [...prev.slice(-199), msg]);
+    if (!chatOpenRef.current) setUnread((n) => n + 1);
+  }, []);
+
+  const pushSystem = useCallback(
+    (text: string) =>
+      pushMessage({
+        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        sender: "",
+        role: "system",
+        text,
+        time: nowTime(),
+      }),
+    [pushMessage]
+  );
 
   // 1. Load meeting info and verify host/student role
   useEffect(() => {
@@ -129,13 +203,20 @@ export default function LiveRoomPage() {
         const savedTeacherId = sessionStorage.getItem("cn251_teacher_id");
         const savedTeacherName = sessionStorage.getItem("cn251_teacher_name");
         if (savedTeacherId && savedTeacherId === data.teacher_id) {
+          const n = savedTeacherName || data.teacher_name;
           setIsHost(true);
-          setUserName(savedTeacherName || data.teacher_name);
-          setJoined(true);
+          userNameRef.current = n;
+          setUserName(n);
         } else {
-          const savedStudent = localStorage.getItem("cn251_student_name") || "";
+          // Returning students keep their name; new ones watch as guests.
+          const savedStudent = (localStorage.getItem("cn251_student_name") || "").trim();
           setNameInput(savedStudent);
+          if (savedStudent) {
+            userNameRef.current = savedStudent;
+            setUserName(savedStudent);
+          }
         }
+        setJoined(Boolean(data.is_live));
       }
       setLoading(false);
     };
@@ -174,9 +255,8 @@ export default function LiveRoomPage() {
     };
   }, [meetingId, isHost, router]);
 
-  // 3. Helper to end meeting (Host)
+  // 3. Helper to end meeting (Host) / leave (student)
   const endMeeting = useCallback(async () => {
-    // Stop all local media
     localCamStreamRef.current?.getTracks().forEach((t) => t.stop());
     localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
     localMicStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -187,9 +267,7 @@ export default function LiveRoomPage() {
       const supabase = getSupabase();
       const mins = Math.max(
         1,
-        Math.round(
-          (Date.now() - new Date(meeting.started_at).getTime()) / 60000
-        )
+        Math.round((Date.now() - new Date(meeting.started_at).getTime()) / 60000)
       );
       await supabase
         .from("meetings")
@@ -209,7 +287,7 @@ export default function LiveRoomPage() {
   useEffect(() => {
     if (!meeting || !meeting.is_live) return;
 
-    const interval = setInterval(() => {
+    const tick = () => {
       const secs = Math.max(
         0,
         Math.floor((Date.now() - new Date(meeting.started_at).getTime()) / 1000)
@@ -220,7 +298,6 @@ export default function LiveRoomPage() {
         if (!timeExceeded) {
           setTimeExceeded(true);
           setTimeOffCountdown(60); // 60 seconds grace period before Call Time Off
-          // Gentle beep alert
           try {
             const ctx = new AudioContext();
             const osc = ctx.createOscillator();
@@ -236,8 +313,9 @@ export default function LiveRoomPage() {
         setTimeExceeded(false);
         setTimeOffCountdown(null);
       }
-    }, 1000);
-
+    };
+    tick();
+    const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
   }, [meeting, maxMinutes, isHost, timeExceeded]);
 
@@ -268,9 +346,8 @@ export default function LiveRoomPage() {
     }
   };
 
-  // 5. Attach active streams to Host's local video elements
+  // 5. Attach active streams to Host's peer connections
   const syncHostTracksToPeer = useCallback((pc: RTCPeerConnection) => {
-    // Remove old senders
     pc.getSenders().forEach((sender) => {
       try {
         pc.removeTrack(sender);
@@ -299,7 +376,6 @@ export default function LiveRoomPage() {
       });
     }
 
-    // Add Mic if active and not already added
     if (localMicStreamRef.current) {
       localMicStreamRef.current.getAudioTracks().forEach((track) => {
         pc.addTrack(track, localMicStreamRef.current!);
@@ -326,12 +402,24 @@ export default function LiveRoomPage() {
     }
   }, [syncHostTracksToPeer]);
 
+  const presencePayload = useCallback(
+    () => ({
+      name: userNameRef.current,
+      role: isHost ? "teacher" : "student",
+      handRaised: handRaisedRef.current,
+      guest: !isHost && !userNameRef.current,
+    }),
+    [isHost]
+  );
+
   // 6. Initialize Supabase Realtime Signaling & Presence
   useEffect(() => {
     if (!joined || !isSupabaseConfigured || !meetingId) return;
 
     const supabase = getSupabase();
     const myPeerId = isHost ? "host" : peerIdRef.current;
+    firstSyncRef.current = true;
+    prevPresenceRef.current = new Map();
 
     const channel = supabase.channel(`room-${meetingId}`, {
       config: {
@@ -373,7 +461,6 @@ export default function LiveRoomPage() {
             if (!remoteAudioStreamRef.current) {
               remoteAudioStreamRef.current = new MediaStream();
             }
-            // Remove ended audio tracks before adding new one
             remoteAudioStreamRef.current.getAudioTracks().forEach((t) => {
               if (t.readyState === "ended" || t.id === event.track.id) {
                 remoteAudioStreamRef.current?.removeTrack(t);
@@ -424,6 +511,15 @@ export default function LiveRoomPage() {
             sdp: offer,
           },
         });
+        // Late joiners see the recent conversation instead of an empty chat.
+        const history = messagesRef.current.filter((m) => m.role !== "system").slice(-50);
+        if (history.length > 0) {
+          channel.send({
+            type: "broadcast",
+            event: "chat-history",
+            payload: { to: payload.from, messages: history },
+          });
+        }
       } else if (payload.type === "offer") {
         const fromId = payload.from as string;
         let pc = pcsRef.current.get(fromId);
@@ -431,9 +527,7 @@ export default function LiveRoomPage() {
         await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
         if (!isHost && localMicStreamRef.current) {
           localMicStreamRef.current.getAudioTracks().forEach((t) => {
-            const alreadyAdded = pc!
-              .getSenders()
-              .some((s) => s.track?.id === t.id);
+            const alreadyAdded = pc!.getSenders().some((s) => s.track?.id === t.id);
             if (!alreadyAdded) pc!.addTrack(t, localMicStreamRef.current!);
           });
         }
@@ -457,27 +551,57 @@ export default function LiveRoomPage() {
       } else if (payload.type === "ice-candidate") {
         const pc = pcsRef.current.get(payload.from);
         if (pc && payload.candidate) {
-          await pc
-            .addIceCandidate(new RTCIceCandidate(payload.candidate))
-            .catch(() => {});
+          await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
         }
       }
     });
 
     channel.on("broadcast", { event: "chat-message" }, ({ payload }) => {
-      setMessages((prev) => [...prev, payload as ChatMsg]);
+      pushMessage(payload as ChatMsg);
+    });
+
+    channel.on("broadcast", { event: "chat-history" }, ({ payload }) => {
+      if (payload.to !== myPeerId) return;
+      const history = (payload.messages || []) as ChatMsg[];
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        return [...history.filter((m) => !seen.has(m.id)), ...prev];
+      });
+    });
+
+    channel.on("broadcast", { event: "reaction" }, ({ payload }) => {
+      spawnReaction(payload.emoji as string);
     });
 
     channel.on("presence", { event: "sync" }, async () => {
       const state = channel.presenceState();
       const list: Participant[] = [];
       Object.entries(state).forEach(([key, presences]) => {
-        const p = presences[0] as unknown as Participant;
+        const p = presences[presences.length - 1] as unknown as Participant;
         if (p) list.push({ ...p, peerId: key });
       });
       setParticipants(list);
 
-      // Host updates viewer count in Supabase
+      // Join / hand-raise notices in chat (skip the very first snapshot).
+      const next = new Map<string, { name: string; hand: boolean }>();
+      list.forEach((p) => {
+        const cur = { name: p.name || "", hand: Boolean(p.handRaised) };
+        next.set(p.peerId, cur);
+        if (firstSyncRef.current || p.peerId === myPeerId) return;
+        const prev = prevPresenceRef.current.get(p.peerId);
+        if (cur.name && !prev?.name) {
+          pushSystem(
+            p.role === "teacher" ? `${cur.name} (Macalin) ayaa soo galay` : `${cur.name} ayaa soo galay`
+          );
+        }
+        if (cur.hand && !prev?.hand && cur.name) {
+          pushSystem(`✋ ${cur.name} wuxuu taagay gacanta`);
+        }
+      });
+      firstSyncRef.current = false;
+      prevPresenceRef.current = next;
+
+      // Host updates viewer count in Supabase (guests count as viewers too)
       if (isHost) {
         const studentCount = list.filter((p) => p.role === "student").length;
         if (studentCount > peakViewersRef.current) {
@@ -495,11 +619,8 @@ export default function LiveRoomPage() {
 
     channel.subscribe(async (status) => {
       if (status === "SUBSCRIBED") {
-        await channel.track({
-          name: userName,
-          role: isHost ? "teacher" : "student",
-          handRaised: false,
-        });
+        subscribedRef.current = true;
+        await channel.track(presencePayload());
 
         if (!isHost) {
           channel.send({
@@ -516,11 +637,23 @@ export default function LiveRoomPage() {
     });
 
     return () => {
+      subscribedRef.current = false;
       pcsRef.current.forEach((pc) => pc.close());
       pcsRef.current.clear();
       supabase.removeChannel(channel);
     };
-  }, [joined, isHost, meetingId, userName, syncHostTracksToPeer]);
+    // spawnReaction is stable (only uses setState)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [joined, isHost, meetingId, syncHostTracksToPeer, presencePayload, pushMessage, pushSystem]);
+
+  // Re-announce presence when the name or hand changes — without reconnecting video.
+  useEffect(() => {
+    userNameRef.current = userName;
+    handRaisedRef.current = handRaised;
+    if (channelRef.current && subscribedRef.current) {
+      channelRef.current.track(presencePayload()).catch(() => {});
+    }
+  }, [userName, handRaised, presencePayload]);
 
   // 7. Sync local video elements whenever screenOn, camOn, or showSelfPreview changes
   useEffect(() => {
@@ -545,8 +678,42 @@ export default function LiveRoomPage() {
     }
   }, [isHost, screenOn, camOn, showSelfPreview]);
 
+  // Keep chat pinned to the newest message
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ block: "end" });
+  }, [messages, chatOpen, panelTab]);
+
+  // Keep fullscreen icon honest when user presses Esc
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  const unlockAudio = () => {
+    if (!remoteAudioRef.current) return;
+    remoteAudioRef.current.muted = false;
+    remoteAudioRef.current.volume = 1;
+    remoteAudioRef.current
+      .play()
+      .then(() => setAudioBlocked(false))
+      .catch(() => {});
+  };
+
+  // Guests must pick a name before taking part — open the inline form.
+  const requireName = (action: PendingAction) => {
+    // Read the ref: this may run from a callback created before the name was set.
+    if (isHost || userNameRef.current) return true;
+    setPendingAction(action);
+    setShowNameForm(true);
+    setChatOpen(true);
+    setPanelTab("chat");
+    return false;
+  };
+
   // 8. Media Controls
   const toggleMic = async () => {
+    if (!requireName("mic")) return;
     setMediaError(null);
     if (!micOn) {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -646,7 +813,6 @@ export default function LiveRoomPage() {
         return;
       }
       try {
-        // 4K Crisp Screen Share (No Glare / Detail Mode) with safe fallback
         let stream: MediaStream;
         try {
           stream = await navigator.mediaDevices.getDisplayMedia({
@@ -696,32 +862,39 @@ export default function LiveRoomPage() {
     }
   };
 
-  const toggleHandRaise = async () => {
-    const next = !handRaised;
-    setHandRaised(next);
-    if (channelRef.current) {
-      await channelRef.current.track({
-        name: userName,
-        role: isHost ? "teacher" : "student",
-        handRaised: next,
-      });
-    }
+  const toggleHandRaise = () => {
+    if (!requireName("hand")) return;
+    setHandRaised((h) => !h);
+  };
+
+  const submitName = (e: React.FormEvent) => {
+    e.preventDefault();
+    const n = nameInput.trim().slice(0, 32);
+    if (!n) return;
+    localStorage.setItem("cn251_student_name", n);
+    userNameRef.current = n;
+    setUserName(n);
+    setShowNameForm(false);
+    unlockAudio(); // this click is a user gesture — good moment to start sound
+    const action = pendingAction;
+    setPendingAction(null);
+    if (action === "hand") setHandRaised(true);
+    if (action === "chat") setTimeout(() => chatInputRef.current?.focus(), 50);
+    if (action === "mic") setTimeout(() => toggleMic(), 0);
   };
 
   const sendChat = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!requireName("chat")) return;
     if (!chatInput.trim() || !channelRef.current) return;
     const msg: ChatMsg = {
-      id: Date.now().toString(),
+      id: `${isHost ? "host" : peerIdRef.current}-${Date.now()}`,
       sender: userName,
       role: isHost ? "teacher" : "student",
-      text: chatInput.trim(),
-      time: new Date().toLocaleTimeString("so-SO", {
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
+      text: chatInput.trim().slice(0, 500),
+      time: nowTime(),
     };
-    setMessages((prev) => [...prev, msg]);
+    pushMessage(msg);
     channelRef.current.send({
       type: "broadcast",
       event: "chat-message",
@@ -730,23 +903,37 @@ export default function LiveRoomPage() {
     setChatInput("");
   };
 
+  function spawnReaction(emoji: string) {
+    const r: FloatingReaction = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      emoji,
+      x: 8 + Math.random() * 30,
+    };
+    setReactions((prev) => [...prev.slice(-24), r]);
+    setTimeout(() => setReactions((prev) => prev.filter((p) => p.id !== r.id)), 2600);
+  }
+
+  const sendReaction = (emoji: string) => {
+    spawnReaction(emoji);
+    channelRef.current?.send({ type: "broadcast", event: "reaction", payload: { emoji } });
+  };
+
   const toggleFullscreen = () => {
     if (!stageRef.current) return;
     if (!document.fullscreenElement) {
       stageRef.current.requestFullscreen().catch(() => {});
-      setIsFullscreen(true);
     } else {
       document.exitFullscreen().catch(() => {});
-      setIsFullscreen(false);
     }
   };
 
   const formatTimer = (totalSecs: number) => {
-    const m = Math.floor(totalSecs / 60)
+    const h = Math.floor(totalSecs / 3600);
+    const m = Math.floor((totalSecs % 3600) / 60)
       .toString()
       .padStart(2, "0");
     const s = (totalSecs % 60).toString().padStart(2, "0");
-    return `${m}:${s}`;
+    return h > 0 ? `${h}:${m}:${s}` : `${m}:${s}`;
   };
 
   if (loading) {
@@ -758,7 +945,7 @@ export default function LiveRoomPage() {
     );
   }
 
-  if (!meeting) {
+  if (!meeting || !meeting.is_live) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-canvas px-4">
         <div className="card animate-fade-up w-full max-w-sm p-8 text-center">
@@ -766,9 +953,13 @@ export default function LiveRoomPage() {
             <MonitorPlay className="h-5 w-5" />
           </span>
           <h1 className="text-lg font-semibold tracking-tight text-ink">
-            Casharkan lama helin
+            {meeting ? "Casharkan wuu dhammaaday" : "Casharkan lama helin"}
           </h1>
-          <p className="mt-1.5 text-sm text-ink-2">Waxaa laga yaabaa inuu xirmay ama link-gu khaldan yahay.</p>
+          <p className="mt-1.5 text-sm text-ink-2">
+            {meeting
+              ? "Live-ka hadda ma socdo. Ka eeg bogga hore casharada hadda socda."
+              : "Waxaa laga yaabaa inuu xirmay ama link-gu khaldan yahay."}
+          </p>
           <button onClick={() => router.push("/")} className="btn btn-primary mt-6 w-full">
             Ku noqo bogga hore
           </button>
@@ -777,64 +968,21 @@ export default function LiveRoomPage() {
     );
   }
 
-  // Student Name Entry Gate
-  if (!joined) {
-    return (
-      <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-canvas px-4">
-        <div className="grid-backdrop pointer-events-none absolute inset-0" />
-        <Link href="/" className="btn btn-ghost btn-sm absolute left-4 top-4 sm:left-6 sm:top-6">
-          <ArrowLeft className="h-3.5 w-3.5" />
-          Bogga hore
-        </Link>
-        <div className="animate-fade-up relative w-full max-w-[400px]">
-          <BrandMark size={40} className="mx-auto mb-8" />
-          <div className="card overflow-hidden">
-            <div className="p-7">
-              <span className="live-badge mb-4">
-                <span className="live-dot" />
-                Live hadda
-              </span>
-              <p className="eyebrow mb-1.5 text-accent-ink">{meeting.subject}</p>
-              <h1 className="text-xl font-semibold tracking-tight text-ink">{meeting.title}</h1>
-              <p className="mt-1 text-sm text-ink-2">Macalinka: {meeting.teacher_name}</p>
-            </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!nameInput.trim()) return;
-                localStorage.setItem("cn251_student_name", nameInput.trim());
-                setUserName(nameInput.trim());
-                setJoined(true);
-              }}
-              className="space-y-4 border-t border-line bg-canvas/40 p-7"
-            >
-              <div>
-                <label className="label">Magacaaga</label>
-                <input
-                  type="text"
-                  required
-                  autoFocus
-                  value={nameInput}
-                  onChange={(e) => setNameInput(e.target.value)}
-                  placeholder="Tusaale: Cabdiraxmaan Cali"
-                  className="field py-3"
-                />
-                <p className="mt-1.5 text-xs text-ink-3">Macalinka iyo ardayda kale ayaa arkaya magacan.</p>
-              </div>
-              <button type="submit" className="btn btn-primary w-full py-3">
-                Ku biir casharka
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            </form>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const ctrl =
-    "btn h-11 rounded-xl px-3.5 text-[13px] sm:px-4";
+  const ctrl = "btn h-11 rounded-xl px-3.5 text-[13px] sm:px-4";
+  const isGuest = !isHost && !userName;
+  const viewerCount = participants.filter((p) => p.role === "student").length;
+  const named = participants
+    .filter((p) => p.name)
+    .sort((a, b) => {
+      if (a.role !== b.role) return a.role === "teacher" ? -1 : 1;
+      if (Boolean(a.handRaised) !== Boolean(b.handRaised)) return a.handRaised ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  const guestCount = participants.filter((p) => !p.name).length;
+  const raisedCount = participants.filter((p) => p.handRaised).length;
+  const showVideo =
+    (isHost && ((screenOn && showSelfPreview) || (!screenOn && camOn))) ||
+    (!isHost && hasRemoteVideo);
 
   return (
     <div className="room-shell flex h-[100dvh] flex-col overflow-hidden bg-canvas text-ink">
@@ -844,6 +992,11 @@ export default function LiveRoomPage() {
       {/* Top Bar */}
       <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-canvas px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-3">
+          {!isHost && (
+            <Link href="/" className="icon-btn shrink-0" aria-label="Bogga hore">
+              <ArrowLeft className="h-4 w-4" />
+            </Link>
+          )}
           <span className="live-badge shrink-0">
             <span className="live-dot" />
             Live
@@ -857,7 +1010,14 @@ export default function LiveRoomPage() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          {/* Live Timer */}
+          <span
+            className="hidden items-center gap-1.5 rounded-lg border border-live/30 bg-live/10 px-2.5 py-1.5 text-xs text-[#ff8b82] sm:flex"
+            title="Daawadayaasha hadda"
+          >
+            <Eye className="h-3.5 w-3.5" />
+            <span className="font-mono font-semibold">{viewerCount}</span>
+          </span>
+
           <div
             className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-xs ${
               timeExceeded
@@ -867,18 +1027,20 @@ export default function LiveRoomPage() {
           >
             <Clock className="h-3.5 w-3.5" />
             <span className="text-ink">{formatTimer(elapsedSeconds)}</span>
-            <span className="hidden text-ink-3 sm:inline">/ {maxMinutes}:00</span>
+            {isHost && <span className="hidden text-ink-3 sm:inline">/ {maxMinutes}:00</span>}
           </div>
 
           <button
-            onClick={() => {
-              setShowParticipants(!showParticipants);
-              setShowChat(false);
-            }}
-            className={`btn btn-sm ${showParticipants ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => setChatOpen((o) => !o)}
+            className="btn btn-secondary btn-sm relative hidden lg:inline-flex"
+            title={chatOpen ? "Qari chat-ka" : "Muuji chat-ka"}
           >
-            <Users className="h-3.5 w-3.5" />
-            <span className="font-mono">{participants.length}</span>
+            {chatOpen ? <PanelRightClose className="h-3.5 w-3.5" /> : <PanelRightOpen className="h-3.5 w-3.5" />}
+            {!chatOpen && unread > 0 && (
+              <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-live px-1 font-mono text-[10px] text-white">
+                {unread > 99 ? "99+" : unread}
+              </span>
+            )}
           </button>
         </div>
       </header>
@@ -912,14 +1074,14 @@ export default function LiveRoomPage() {
 
       {/* Media / Permission Error Banner */}
       {mediaError && (
-        <div className="flex items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs text-amber-200">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs text-amber-200">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
             <span>{mediaError}</span>
           </div>
           <button
             onClick={() => setMediaError(null)}
-            className="text-amber-300 hover:text-white cursor-pointer"
+            className="cursor-pointer text-amber-300 hover:text-white"
             aria-label="Xir digniinta"
           >
             <X className="h-4 w-4" />
@@ -927,219 +1089,335 @@ export default function LiveRoomPage() {
         </div>
       )}
 
-      {/* Student Audio Unblock Banner (if browser blocked autoplay) */}
-      {!isHost && audioBlocked && (
-        <div className="flex items-center justify-between gap-3 border-b border-blue-500/40 bg-blue-500/15 px-4 py-2 text-xs text-blue-100">
-          <span>Browser-ka ayaa xiray codka macalinka. Riix badhanka si aad u maqasho:</span>
-          <button
-            onClick={() => {
-              if (remoteAudioRef.current) {
-                remoteAudioRef.current.muted = false;
-                remoteAudioRef.current.volume = 1;
-                remoteAudioRef.current
-                  .play()
-                  .then(() => setAudioBlocked(false))
-                  .catch(() => {});
-              }
-            }}
-            className="btn btn-primary btn-sm"
-          >
-            Fur Codka Macalinka
-          </button>
-        </div>
-      )}
-
-      {/* Main Content Area */}
-      <div className="relative flex flex-1 overflow-hidden">
-        {/* Video Stage */}
-        <div
-          ref={stageRef}
-          className="relative flex flex-1 items-center justify-center overflow-hidden bg-canvas p-2 sm:p-4"
-        >
-          <video
-            ref={mainVideoRef}
-            autoPlay
-            playsInline
-            muted={isHost}
-            className={`crisp-screen-video h-full w-full rounded-xl border border-line bg-black object-contain ${
-              (isHost && ((screenOn && showSelfPreview) || (!screenOn && camOn))) ||
-              (!isHost && hasRemoteVideo)
-                ? "block"
-                : "hidden"
+      {/* Main Content: stream left, chat right (desktop) / chat below (phone) */}
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        <div className={`flex min-h-0 min-w-0 flex-col lg:flex-1 ${chatOpen ? "" : "flex-1"}`}>
+          {/* Video Stage */}
+          <div
+            ref={stageRef}
+            className={`relative flex items-center justify-center overflow-hidden bg-black ${
+              chatOpen ? "aspect-video w-full shrink-0 lg:aspect-auto lg:min-h-0 lg:flex-1" : "min-h-0 flex-1"
             }`}
-          />
-
-          {/* Host Screen-Sharing Active Card (prevents infinite mirror tunnel) */}
-          {isHost && screenOn && !showSelfPreview && (
-            <div className="animate-fade-up flex max-w-md flex-col items-center rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-8 text-center">
-              <span className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-400">
-                <MonitorUp className="h-7 w-7" />
-              </span>
-              <h2 className="text-base font-semibold tracking-tight text-ink">
-                Shaashaddaada 4K waa la wadaagayaa
-              </h2>
-              <p className="mt-1.5 text-sm text-ink-2">
-                Ardayda oo dhan waxay hadda si nadiif ah u arkayaan shaashaddaada. Waxaad furi kartaa casharkaaga (PDF, Slide, Code) — muraayad dib u soo noqonaysa ma jirto.
-              </p>
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-                <button
-                  onClick={toggleScreenShare}
-                  className="btn btn-danger btn-sm"
-                >
-                  <MonitorOff className="h-4 w-4" />
-                  Jooji Screen Share
-                </button>
-                <button
-                  onClick={() => setShowSelfPreview(true)}
-                  className="btn btn-secondary btn-sm"
-                >
-                  Eeg Preview
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Waiting placeholder when no video/screen is shared yet */}
-          {((isHost && !screenOn && !camOn) || (!isHost && !hasRemoteVideo)) && (
-            <div className="animate-fade-up flex max-w-sm flex-col items-center text-center">
-              <span className="relative mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-line-strong bg-surface text-ink-2">
-                <MonitorPlay className="h-6 w-6" />
-                {!isHost && (
-                  <span className="absolute -right-1 -top-1 h-3 w-3 animate-spin rounded-full border-2 border-line-strong border-t-ink" />
-                )}
-              </span>
-              <h2 className="text-base font-semibold tracking-tight text-ink">
-                {isHost
-                  ? "Diyaar baad tahay"
-                  : `Waxaa la sugayaa ${meeting.teacher_name}`}
-              </h2>
-              <p className="mt-1.5 text-sm text-ink-2">
-                {isHost
-                  ? "Riix “Share screen” si ardaydu u arkaan shaashaddaada — tayo sare oo nadiif ah."
-                  : "Marka macalinku furo shaashadda ama kamaradda, halkan ayay ka soo muuqanaysaa."}
-              </p>
-            </div>
-          )}
-
-          {/* Fullscreen Button */}
-          <button
-            onClick={toggleFullscreen}
-            title="Shaashad buuxda"
-            className="absolute right-4 top-4 inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-white/10 bg-black/50 text-ink-2 backdrop-blur-md transition-colors hover:text-ink sm:right-6 sm:top-6"
           >
-            {isFullscreen ? (
-              <Minimize2 className="h-4 w-4" />
-            ) : (
-              <Maximize2 className="h-4 w-4" />
-            )}
-          </button>
-
-          {/* Host PiP Camera when Screen Sharing */}
-          {isHost && screenOn && camOn && (
             <video
-              ref={pipVideoRef}
+              ref={mainVideoRef}
               autoPlay
               playsInline
+              // Teacher's sound plays through the separate <audio> element,
+              // so the video stays muted and can always autoplay.
               muted
-              className="absolute bottom-5 right-5 h-28 w-44 rounded-xl border border-line-strong object-cover shadow-[0_12px_40px_-8px_rgb(0_0_0/0.9)] sm:h-32 sm:w-52"
+              className={`crisp-screen-video h-full w-full bg-black object-contain ${showVideo ? "block" : "hidden"}`}
             />
-          )}
+
+            {/* Host Screen-Sharing Active Card (prevents infinite mirror tunnel) */}
+            {isHost && screenOn && !showSelfPreview && (
+              <div className="animate-fade-up m-4 flex max-w-md flex-col items-center rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-6 text-center sm:p-8">
+                <span className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-400">
+                  <MonitorUp className="h-7 w-7" />
+                </span>
+                <h2 className="text-base font-semibold tracking-tight text-ink">
+                  Shaashaddaada 4K waa la wadaagayaa
+                </h2>
+                <p className="mt-1.5 text-sm text-ink-2">
+                  Ardayda oo dhan waxay hadda si nadiif ah u arkayaan shaashaddaada. Waxaad furi kartaa casharkaaga (PDF, Slide, Code) — muraayad dib u soo noqonaysa ma jirto.
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                  <button onClick={toggleScreenShare} className="btn btn-danger btn-sm">
+                    <MonitorOff className="h-4 w-4" />
+                    Jooji Screen Share
+                  </button>
+                  <button onClick={() => setShowSelfPreview(true)} className="btn btn-secondary btn-sm">
+                    Eeg Preview
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Waiting placeholder when no video/screen is shared yet */}
+            {((isHost && !screenOn && !camOn) || (!isHost && !hasRemoteVideo)) && (
+              <div className="animate-fade-up flex max-w-sm flex-col items-center px-6 text-center">
+                <span className="relative mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-line-strong bg-surface text-ink-2">
+                  <MonitorPlay className="h-6 w-6" />
+                  {!isHost && (
+                    <span className="absolute -right-1 -top-1 h-3 w-3 animate-spin rounded-full border-2 border-line-strong border-t-ink" />
+                  )}
+                </span>
+                <h2 className="text-base font-semibold tracking-tight text-ink">
+                  {isHost ? "Diyaar baad tahay" : `Waxaa la sugayaa ${meeting.teacher_name}`}
+                </h2>
+                <p className="mt-1.5 text-sm text-ink-2">
+                  {isHost
+                    ? "Riix “Share screen” si ardaydu u arkaan shaashaddaada — tayo sare oo nadiif ah."
+                    : "Marka macalinku furo shaashadda ama kamaradda, halkan ayay ka soo muuqanaysaa."}
+                </p>
+              </div>
+            )}
+
+            {/* Overlay: live + viewers (top-left), like stream players */}
+            <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2">
+              <span className="flex items-center gap-1.5 rounded-md bg-live px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-white">
+                Live
+              </span>
+              <span className="flex items-center gap-1 rounded-md bg-black/60 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur">
+                <Eye className="h-3 w-3" />
+                <span className="font-mono">{viewerCount}</span>
+              </span>
+            </div>
+
+            {/* Click-to-hear overlay when the browser blocks autoplay sound */}
+            {!isHost && audioBlocked && (
+              <button
+                onClick={unlockAudio}
+                className="animate-fade-up absolute bottom-4 left-1/2 flex -translate-x-1/2 cursor-pointer items-center gap-2 rounded-full bg-ink px-4 py-2.5 text-sm font-semibold text-canvas shadow-[0_10px_30px_-8px_rgb(0_0_0/0.9)] hover:bg-white"
+              >
+                <Volume2 className="h-4 w-4" />
+                Riix si aad u maqasho codka
+              </button>
+            )}
+
+            {/* Floating reactions */}
+            <div className="pointer-events-none absolute inset-y-0 right-0 w-1/2 overflow-hidden">
+              {reactions.map((r) => (
+                <span
+                  key={r.id}
+                  className="reaction-float absolute bottom-4 text-2xl sm:text-3xl"
+                  style={{ right: `${r.x}%` }}
+                >
+                  {r.emoji}
+                </span>
+              ))}
+            </div>
+
+            {/* Fullscreen Button */}
+            <button
+              onClick={toggleFullscreen}
+              title="Shaashad buuxda"
+              className="absolute right-3 top-3 inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-white/10 bg-black/50 text-ink-2 backdrop-blur-md transition-colors hover:text-ink"
+            >
+              {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+
+            {/* Host PiP Camera when Screen Sharing */}
+            {isHost && screenOn && camOn && (
+              <video
+                ref={pipVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className="absolute bottom-4 right-4 h-24 w-36 rounded-xl border border-line-strong object-cover shadow-[0_12px_40px_-8px_rgb(0_0_0/0.9)] sm:h-32 sm:w-52"
+              />
+            )}
+          </div>
+
+          {/* Stream info bar */}
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-canvas px-3 py-2.5 sm:px-4 lg:border-b-0 lg:border-t">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="relative shrink-0">
+                <span className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-live bg-surface-3 text-xs font-semibold text-ink">
+                  {initials(meeting.teacher_name)}
+                </span>
+                <span className="absolute -bottom-1 left-1/2 -translate-x-1/2 rounded bg-live px-1 text-[8px] font-bold uppercase leading-[13px] text-white">
+                  Live
+                </span>
+              </span>
+              <div className="min-w-0 leading-tight">
+                <p className="truncate text-sm font-semibold text-ink">{meeting.teacher_name}</p>
+                <p className="truncate text-xs text-ink-2">{meeting.title}</p>
+                <span className="mt-1 inline-block rounded bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-ink-2">
+                  {meeting.subject}
+                </span>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-3 text-xs text-ink-2">
+              <span className="flex items-center gap-1 text-[#ff8b82]">
+                <Users className="h-3.5 w-3.5" />
+                <span className="font-mono font-semibold">{viewerCount}</span>
+                <span className="hidden sm:inline">daawade</span>
+              </span>
+              {raisedCount > 0 && (
+                <span className="flex items-center gap-1 text-warn">
+                  <Hand className="h-3.5 w-3.5" />
+                  <span className="font-mono">{raisedCount}</span>
+                </span>
+              )}
+            </div>
+          </div>
         </div>
 
-        {/* Side Panel: Chat or Participants */}
-        {(showChat || showParticipants) && (
-          <aside className="animate-fade-up absolute inset-0 z-20 flex flex-col bg-surface sm:static sm:w-80 sm:animate-none sm:border-l sm:border-line">
-            <div className="flex h-12 items-center justify-between border-b border-line px-4">
-              <h3 className="text-sm font-semibold text-ink">
-                {showChat ? "Chat" : `Ka qaybgalayaasha · ${participants.length}`}
-              </h3>
+        {/* Chat / People panel */}
+        {chatOpen && (
+          <aside className="flex min-h-0 flex-1 flex-col bg-surface lg:w-[340px] lg:flex-none lg:border-l lg:border-line">
+            <div className="flex h-11 shrink-0 items-center gap-1 border-b border-line px-2">
+              <TabBtn active={panelTab === "chat"} onClick={() => setPanelTab("chat")}>
+                <MessageSquare className="h-3.5 w-3.5" />
+                Chat
+              </TabBtn>
+              <TabBtn active={panelTab === "people"} onClick={() => setPanelTab("people")}>
+                <Users className="h-3.5 w-3.5" />
+                Dadka
+                <span className="font-mono text-ink-3">{participants.length}</span>
+              </TabBtn>
               <button
-                onClick={() => {
-                  setShowChat(false);
-                  setShowParticipants(false);
-                }}
-                className="icon-btn"
-                aria-label="Xir"
+                onClick={() => setChatOpen(false)}
+                className="icon-btn ml-auto"
+                aria-label="Qari"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            {showChat && (
+            {panelTab === "chat" && (
               <>
-                <div className="flex-1 space-y-4 overflow-y-auto p-4">
-                  {messages.length === 0 ? (
-                    <p className="mt-10 text-center text-xs text-ink-3">
-                      Weli fariin lama dirin.
-                    </p>
-                  ) : (
-                    messages.map((m) => (
-                      <div key={m.id} className="text-[13px]">
-                        <div className="mb-0.5 flex items-baseline gap-2">
-                          <span className={`font-medium ${m.role === "teacher" ? "text-accent-ink" : "text-ink"}`}>
-                            {m.sender}
+                <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 py-3">
+                  <p className="mb-2 rounded-lg border border-line bg-canvas/50 px-3 py-2 text-[12px] leading-relaxed text-ink-3">
+                    Ku soo dhowow chat-ka casharka <span className="text-ink-2">{meeting.title}</span>. Ixtiraam
+                    macalinka iyo ardayda kale.
+                  </p>
+                  {messages.map((m) =>
+                    m.role === "system" ? (
+                      <p key={m.id} className="px-1 py-0.5 text-[12px] italic text-ink-3">
+                        {m.text}
+                      </p>
+                    ) : (
+                      <p key={m.id} className="rounded-md px-1 py-0.5 text-[13px] leading-relaxed hover:bg-surface-2">
+                        <span className="mr-1.5 font-mono text-[10px] text-ink-3">{m.time}</span>
+                        {m.role === "teacher" && (
+                          <span className="mr-1 rounded bg-accent px-1 py-px align-[1px] text-[9px] font-bold uppercase text-white">
+                            Macalin
                           </span>
-                          {m.role === "teacher" && (
-                            <span className="rounded border border-accent/30 px-1 text-[10px] text-accent-ink">
-                              Macalin
-                            </span>
-                          )}
-                          <span className="ml-auto font-mono text-[10px] text-ink-3">{m.time}</span>
-                        </div>
-                        <p className="leading-relaxed text-ink-2">{m.text}</p>
-                      </div>
-                    ))
+                        )}
+                        <span className="font-semibold" style={{ color: m.role === "teacher" ? "#9dbbf7" : nameColor(m.sender) }}>
+                          {m.sender}
+                        </span>
+                        <span className="text-ink-3">: </span>
+                        <span className="break-words text-ink">{m.text}</span>
+                      </p>
+                    )
                   )}
+                  <div ref={chatEndRef} />
                 </div>
-                <form onSubmit={sendChat} className="flex gap-2 border-t border-line p-3">
-                  <input
-                    type="text"
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    placeholder="Qor fariin…"
-                    className="field py-2 text-[13px]"
-                  />
-                  <button type="submit" className="btn btn-primary px-3" aria-label="Dir">
-                    <Send className="h-4 w-4" />
-                  </button>
-                </form>
+
+                {/* Reactions */}
+                <div className="flex shrink-0 items-center gap-1 border-t border-line px-3 pt-2">
+                  {REACTIONS.map((e) => (
+                    <button
+                      key={e}
+                      onClick={() => sendReaction(e)}
+                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-lg transition-transform hover:scale-110 hover:bg-surface-2 active:scale-95"
+                      aria-label={`Dir ${e}`}
+                    >
+                      {e}
+                    </button>
+                  ))}
+                </div>
+
+                {isGuest && showNameForm ? (
+                  <form onSubmit={submitName} className="shrink-0 space-y-2 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+                    <label className="text-xs font-medium text-ink-2">
+                      Magacaaga — macalinka iyo ardayda ayaa arkaya
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        required
+                        autoFocus
+                        maxLength={32}
+                        value={nameInput}
+                        onChange={(e) => setNameInput(e.target.value)}
+                        placeholder="Tusaale: Cabdiraxmaan Cali"
+                        className="field py-2 text-[13px]"
+                      />
+                      <button type="submit" className="btn btn-accent px-3" aria-label="Ku biir">
+                        <ArrowRight className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowNameForm(false);
+                        setPendingAction(null);
+                      }}
+                      className="text-xs text-ink-3 hover:text-ink-2"
+                    >
+                      Hadda maya — sii daawo
+                    </button>
+                  </form>
+                ) : isGuest ? (
+                  <div className="shrink-0 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+                    <button
+                      onClick={() => requireName("chat")}
+                      className="btn btn-accent w-full"
+                    >
+                      Ku biir chat-ka
+                      <ArrowRight className="h-4 w-4" />
+                    </button>
+                    <p className="mt-1.5 text-center text-[11px] text-ink-3">
+                      Waad daawan kartaa adigoon magac gelin. Magac ayaa loo baahan yahay si aad u qorto.
+                    </p>
+                  </div>
+                ) : (
+                  <form onSubmit={sendChat} className="flex shrink-0 gap-2 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+                    <input
+                      ref={chatInputRef}
+                      type="text"
+                      value={chatInput}
+                      maxLength={500}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      placeholder={`Qor fariin ahaan ${userName}…`}
+                      className="field py-2 text-[13px]"
+                    />
+                    <button type="submit" className="btn btn-primary px-3" aria-label="Dir">
+                      <Send className="h-4 w-4" />
+                    </button>
+                  </form>
+                )}
               </>
             )}
 
-            {showParticipants && (
-              <ul className="flex-1 overflow-y-auto p-2">
-                {participants.map((p) => (
-                  <li
-                    key={p.peerId}
-                    className="flex items-center justify-between rounded-lg px-2.5 py-2 text-[13px] hover:bg-surface-2"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line-strong bg-surface-3 text-[10px] font-semibold text-ink-2">
-                        {(p.name || "?").slice(0, 1).toUpperCase()}
-                      </span>
-                      <span className="truncate font-medium text-ink">{p.name}</span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {p.handRaised && (
-                        <span className="flex items-center gap-1 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] text-warn">
-                          <Hand className="h-3 w-3" /> Su&apos;aal
+            {panelTab === "people" && (
+              <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                <ul>
+                  {named.map((p) => (
+                    <li
+                      key={p.peerId}
+                      className="flex items-center justify-between rounded-lg px-2.5 py-2 text-[13px] hover:bg-surface-2"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-surface-3 text-[10px] font-semibold"
+                          style={{ color: p.role === "teacher" ? "#9dbbf7" : nameColor(p.name) }}
+                        >
+                          {initials(p.name)}
                         </span>
-                      )}
-                      <span className="text-[11px] text-ink-3">
-                        {p.role === "teacher" ? "Macalin" : "Arday"}
-                      </span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+                        <span className="truncate font-medium text-ink">{p.name}</span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {p.handRaised && (
+                          <span className="flex items-center gap-1 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] text-warn">
+                            <Hand className="h-3 w-3" /> Su&apos;aal
+                          </span>
+                        )}
+                        <span className={`text-[11px] ${p.role === "teacher" ? "text-accent-ink" : "text-ink-3"}`}>
+                          {p.role === "teacher" ? "Macalin" : "Arday"}
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                {guestCount > 0 && (
+                  <p className="mt-2 flex items-center gap-2 border-t border-line px-2.5 pt-3 text-xs text-ink-3">
+                    <Eye className="h-3.5 w-3.5" />
+                    +{guestCount} daawade oo aan weli magac gelin
+                  </p>
+                )}
+              </div>
             )}
           </aside>
         )}
       </div>
 
       {/* Bottom Controls Bar */}
-      <footer className="flex shrink-0 items-center justify-center gap-2 border-t border-line bg-canvas px-3 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:gap-2.5">
-        {/* Mic Toggle */}
+      <footer className="flex shrink-0 items-center justify-center gap-2 border-t border-line bg-canvas px-3 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:gap-2.5">
         <button
           onClick={toggleMic}
           title={micOn ? "Aamusi" : "Fur makarafoonka"}
@@ -1149,7 +1427,6 @@ export default function LiveRoomPage() {
           <span className="hidden sm:inline">{micOn ? "Mute" : "Unmute"}</span>
         </button>
 
-        {/* Teacher-only controls: Camera & Screen Share */}
         {isHost && (
           <>
             <button
@@ -1157,11 +1434,7 @@ export default function LiveRoomPage() {
               title="Kamarad"
               className={`${ctrl} btn-secondary ${camOn ? "" : "text-ink-2"}`}
             >
-              {camOn ? (
-                <Video className="h-4 w-4 text-ok" />
-              ) : (
-                <VideoOff className="h-4 w-4" />
-              )}
+              {camOn ? <Video className="h-4 w-4 text-ok" /> : <VideoOff className="h-4 w-4" />}
               <span className="hidden sm:inline">Kamarad</span>
             </button>
 
@@ -1169,51 +1442,80 @@ export default function LiveRoomPage() {
               onClick={toggleScreenShare}
               className={`${ctrl} ${screenOn ? "btn-secondary text-ok" : "btn-primary"}`}
             >
-              {screenOn ? (
-                <MonitorOff className="h-4 w-4" />
-              ) : (
-                <MonitorUp className="h-4 w-4" />
-              )}
+              {screenOn ? <MonitorOff className="h-4 w-4" /> : <MonitorUp className="h-4 w-4" />}
               <span>{screenOn ? "Jooji share" : "Share screen"}</span>
             </button>
           </>
         )}
 
-        {/* Student Raise Hand */}
         {!isHost && (
           <button
             onClick={toggleHandRaise}
-            className={`${ctrl} ${
-              handRaised ? "bg-warn text-black hover:bg-[#f0b155]" : "btn-secondary"
-            }`}
+            className={`${ctrl} ${handRaised ? "bg-warn text-black hover:bg-[#f0b155]" : "btn-secondary"}`}
           >
             <Hand className="h-4 w-4" />
-            <span className="hidden sm:inline">
-              {handRaised ? "Deji gacanta" : "Gacan taag"}
-            </span>
+            <span className="hidden sm:inline">{handRaised ? "Deji gacanta" : "Gacan taag"}</span>
           </button>
         )}
 
-        {/* Chat Toggle */}
         <button
           onClick={() => {
-            setShowChat(!showChat);
-            setShowParticipants(false);
+            if (chatOpen && panelTab === "chat") setChatOpen(false);
+            else {
+              setChatOpen(true);
+              setPanelTab("chat");
+            }
           }}
-          className={`${ctrl} ${showChat ? "btn-primary" : "btn-secondary"}`}
+          className={`${ctrl} relative ${chatOpen && panelTab === "chat" ? "btn-primary" : "btn-secondary"}`}
         >
           <MessageSquare className="h-4 w-4" />
           <span className="hidden sm:inline">Chat</span>
+          {unread > 0 && !(chatOpen && panelTab === "chat") && (
+            <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-live px-1 font-mono text-[10px] text-white">
+              {unread > 99 ? "99+" : unread}
+            </span>
+          )}
         </button>
 
         <span className="mx-1 hidden h-6 w-px bg-line-strong sm:block" />
 
-        {/* Leave / End Meeting */}
         <button onClick={endMeeting} className={`${ctrl} btn-danger`}>
           <PhoneOff className="h-4 w-4" />
           <span>{isHost ? "Xir casharka" : "Ka bax"}</span>
         </button>
       </footer>
     </div>
+  );
+}
+
+function initials(name: string) {
+  return (
+    name
+      .split(" ")
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => p[0]?.toUpperCase())
+      .join("") || "?"
+  );
+}
+
+function TabBtn({
+  active,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={`flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
+        active ? "bg-surface-3 text-ink" : "text-ink-3 hover:bg-surface-2 hover:text-ink-2"
+      }`}
+    >
+      {children}
+    </button>
   );
 }
