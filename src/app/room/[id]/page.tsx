@@ -150,6 +150,7 @@ export default function LiveRoomPage() {
   const channelRef = useRef<ReturnType<ReturnType<typeof getSupabase>["channel"]> | null>(null);
   const subscribedRef = useRef(false);
   const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const localCamStreamRef = useRef<MediaStream | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
   const localMicStreamRef = useRef<MediaStream | null>(null);
@@ -392,19 +393,23 @@ export default function LiveRoomPage() {
   const renegotiateAllPeers = useCallback(async () => {
     if (!channelRef.current) return;
     for (const [remotePeerId, pc] of pcsRef.current.entries()) {
-      syncHostTracksToPeer(pc);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      channelRef.current.send({
-        type: "broadcast",
-        event: "webrtc-signal",
-        payload: {
-          type: "offer",
-          to: remotePeerId,
-          from: "host",
-          sdp: offer,
-        },
-      });
+      try {
+        syncHostTracksToPeer(pc);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        channelRef.current.send({
+          type: "broadcast",
+          event: "webrtc-signal",
+          payload: {
+            type: "offer",
+            to: remotePeerId,
+            from: "host",
+            sdp: offer,
+          },
+        });
+      } catch {
+        // Ignore stale peer so remaining students still receive the stream
+      }
     }
   }, [syncHostTracksToPeer]);
 
@@ -531,6 +536,11 @@ export default function LiveRoomPage() {
         let pc = pcsRef.current.get(fromId);
         if (!pc) pc = createPeerConnection(fromId);
         await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        const queued = pendingIceRef.current.get(fromId) || [];
+        for (const cand of queued) {
+          await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        }
+        pendingIceRef.current.delete(fromId);
         if (!isHost && localMicStreamRef.current) {
           localMicStreamRef.current.getAudioTracks().forEach((t) => {
             const alreadyAdded = pc!.getSenders().some((s) => s.track?.id === t.id);
@@ -553,11 +563,22 @@ export default function LiveRoomPage() {
         const pc = pcsRef.current.get(payload.from);
         if (pc) {
           await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+          const queued = pendingIceRef.current.get(payload.from) || [];
+          for (const cand of queued) {
+            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
+          pendingIceRef.current.delete(payload.from);
         }
       } else if (payload.type === "ice-candidate") {
         const pc = pcsRef.current.get(payload.from);
-        if (pc && payload.candidate) {
-          await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
+        if (payload.candidate) {
+          if (pc && pc.remoteDescription) {
+            await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
+          } else {
+            const list = pendingIceRef.current.get(payload.from) || [];
+            list.push(payload.candidate);
+            pendingIceRef.current.set(payload.from, list);
+          }
         }
       }
     });
@@ -609,6 +630,28 @@ export default function LiveRoomPage() {
 
       // Host updates viewer count in Supabase (guests count as viewers too)
       if (isHost) {
+        for (const p of list) {
+          if (p.role === "student" && !pcsRef.current.has(p.peerId)) {
+            try {
+              const pc = createPeerConnection(p.peerId);
+              syncHostTracksToPeer(pc);
+              const offer = await pc.createOffer();
+              await pc.setLocalDescription(offer);
+              channel.send({
+                type: "broadcast",
+                event: "webrtc-signal",
+                payload: {
+                  type: "offer",
+                  to: p.peerId,
+                  from: "host",
+                  sdp: offer,
+                },
+              });
+            } catch {
+              // ignore
+            }
+          }
+        }
         const studentCount = list.filter((p) => p.role === "student").length;
         if (studentCount > peakViewersRef.current) {
           peakViewersRef.current = studentCount;
@@ -660,6 +703,13 @@ export default function LiveRoomPage() {
       channelRef.current.track(presencePayload()).catch(() => {});
     }
   }, [userName, handRaised, presencePayload]);
+
+  // Ensure student video starts playing once unhidden
+  useEffect(() => {
+    if (!isHost && hasRemoteVideo && mainVideoRef.current) {
+      mainVideoRef.current.play().catch(() => {});
+    }
+  }, [isHost, hasRemoteVideo]);
 
   // 7. Sync local video elements whenever screenOn, camOn, or showSelfPreview changes
   useEffect(() => {
