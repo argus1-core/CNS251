@@ -26,6 +26,7 @@ import {
 import SupabaseSetupBanner from "@/components/SupabaseSetupBanner";
 import Brand, { BrandMark } from "@/components/Brand";
 import { NavLinks } from "@/components/SiteNav";
+import { InstallButton } from "@/components/InstallPrompt";
 
 export default function AdminDashboardPage() {
   const [authenticated, setAuthenticated] = useState(false);
@@ -263,6 +264,9 @@ export default function AdminDashboardPage() {
           <ArrowLeft className="h-3.5 w-3.5" />
           Bogga hore
         </Link>
+        <div className="absolute right-4 top-4 sm:right-6 sm:top-6">
+          <InstallButton />
+        </div>
         <div className="animate-fade-up relative w-full max-w-[380px]">
           <BrandMark size={40} className="mx-auto mb-8" />
           {!isSupabaseConfigured && <SupabaseSetupBanner />}
@@ -318,6 +322,7 @@ export default function AdminDashboardPage() {
 
           <div className="flex items-center gap-2">
             <NavLinks exclude={["/admin"]} />
+            <InstallButton />
             <button
               onClick={toggleMaintenance}
               className={`btn btn-sm ${

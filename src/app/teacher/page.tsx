@@ -20,6 +20,7 @@ import MaintenanceScreen from "@/components/MaintenanceScreen";
 import SupabaseSetupBanner from "@/components/SupabaseSetupBanner";
 import Brand, { BrandMark } from "@/components/Brand";
 import { NavLinks } from "@/components/SiteNav";
+import { InstallButton } from "@/components/InstallPrompt";
 
 export default function TeacherPortalPage() {
   const router = useRouter();
@@ -182,6 +183,9 @@ export default function TeacherPortalPage() {
           <ArrowLeft className="h-3.5 w-3.5" />
           Bogga hore
         </Link>
+        <div className="absolute right-4 top-4 sm:right-6 sm:top-6">
+          <InstallButton />
+        </div>
         <div className="animate-fade-up relative w-full max-w-[380px]">
           <BrandMark size={40} className="mx-auto mb-8" />
           {!isSupabaseConfigured && <SupabaseSetupBanner />}
@@ -244,8 +248,9 @@ export default function TeacherPortalPage() {
         <div className="mx-auto flex h-16 max-w-5xl items-center justify-between px-4 sm:px-6">
           <Brand name={settings?.app_name || "Fasalka Live"} sub="Macalin" />
 
-          <div className="flex items-center gap-3">
-            <NavLinks exclude={["/teacher", "/admin"]} />
+          <div className="flex items-center gap-2 sm:gap-3">
+            <NavLinks exclude={["/teacher"]} />
+            <InstallButton />
             <div className="hidden text-right leading-tight lg:block">
               <p className="text-sm font-medium text-ink">{teacher.name}</p>
               <p className="text-xs text-ink-3">{teacher.subject}</p>
