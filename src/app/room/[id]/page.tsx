@@ -120,6 +120,10 @@ export default function LiveRoomPage() {
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
+  // What the teacher picked in the share dialog: "monitor" (whole screen),
+  // "window" or "browser" (a tab). Only a tab can be previewed safely —
+  // a screen or window may contain this page and loop forever.
+  const [shareSurface, setShareSurface] = useState<string>("");
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
 
@@ -824,7 +828,11 @@ export default function LiveRoomPage() {
               frameRate: { ideal: 30 },
             },
             audio: true,
-          });
+            // Hide this lesson tab from the picker so it can't share itself.
+            selfBrowserSurface: "exclude",
+            surfaceSwitching: "include",
+            preferCurrentTab: false,
+          } as DisplayMediaStreamOptions);
         } catch (firstErr) {
           const name = firstErr instanceof Error ? firstErr.name : "";
           if (name === "NotAllowedError" || name === "AbortError") {
@@ -839,10 +847,17 @@ export default function LiveRoomPage() {
           videoTrack.onended = () => {
             localScreenStreamRef.current = null;
             setScreenOn(false);
+            setShowSelfPreview(false);
+            setShareSurface("");
             renegotiateAllPeers();
           };
         }
 
+        const surface =
+          (videoTrack?.getSettings() as MediaTrackSettings & { displaySurface?: string })
+            ?.displaySurface || "monitor";
+        setShareSurface(surface);
+        setShowSelfPreview(false);
         localScreenStreamRef.current = stream;
         setScreenOn(true);
         await renegotiateAllPeers();
@@ -860,6 +875,8 @@ export default function LiveRoomPage() {
       localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
       localScreenStreamRef.current = null;
       setScreenOn(false);
+      setShowSelfPreview(false);
+      setShareSurface("");
       await renegotiateAllPeers();
     }
   };
@@ -1121,16 +1138,27 @@ export default function LiveRoomPage() {
                   Shaashaddaada 4K waa la wadaagayaa
                 </h2>
                 <p className="mt-1.5 text-sm text-ink-2">
-                  Ardayda oo dhan waxay hadda si nadiif ah u arkayaan shaashaddaada. Waxaad furi kartaa casharkaaga (PDF, Slide, Code) — muraayad dib u soo noqonaysa ma jirto.
+                  Ardayda oo dhan waxay hadda si nadiif ah u arkayaan shaashaddaada. U gudub
+                  casharkaaga (PDF, Slide, Code) — boggan ha ku soo noqon inta aad wadaagayso.
                 </p>
+                {shareSurface !== "browser" && (
+                  <p className="mt-3 rounded-lg border border-warn/30 bg-warn/10 px-3 py-2 text-xs leading-relaxed text-warn">
+                    Talo: si muraayad isku celcelinaysa aysan u dhicin, wadaag <b>window</b> ama{" "}
+                    <b>tab</b> gaar ah (tusaale PowerPoint ama PDF) halkii aad ka wadaagi lahayd
+                    shaashadda oo dhan.
+                  </p>
+                )}
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                   <button onClick={toggleScreenShare} className="btn btn-danger btn-sm">
                     <MonitorOff className="h-4 w-4" />
                     Jooji Screen Share
                   </button>
-                  <button onClick={() => setShowSelfPreview(true)} className="btn btn-secondary btn-sm">
-                    Eeg Preview
-                  </button>
+                  {/* Preview only for a tab share — a screen/window share would mirror itself */}
+                  {shareSurface === "browser" && (
+                    <button onClick={() => setShowSelfPreview(true)} className="btn btn-secondary btn-sm">
+                      Eeg Preview
+                    </button>
+                  )}
                 </div>
               </div>
             )}
