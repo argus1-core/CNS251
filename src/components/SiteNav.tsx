@@ -44,10 +44,10 @@ export function NavLinks({ exclude = [] as string[] }: { exclude?: string[] }) {
   );
 }
 
-/** Mobile: fixed bottom tab bar, hidden in the live room. */
+/** Mobile: fixed bottom tab bar, hidden on student home and live room. */
 export function MobileTabBar() {
   const pathname = usePathname();
-  if (pathname?.startsWith("/room/")) return null;
+  if (pathname === "/" || pathname?.startsWith("/room/")) return null;
 
   return (
     <nav
