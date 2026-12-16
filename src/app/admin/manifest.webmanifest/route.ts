@@ -1,0 +1,32 @@
+import { NextResponse } from "next/server";
+
+export const runtime = "edge";
+
+export function GET() {
+  const manifest = {
+    id: "/admin",
+    name: "CNS251 Admin",
+    short_name: "CNS251 Admin",
+    description:
+      "Maamulka guud ee CNS251 — maamul macalimiinta, waqtiga, ogeysiisyada, iyo xiridda app-ka.",
+    start_url: "/admin?source=app",
+    scope: "/admin",
+    display: "standalone",
+    orientation: "any",
+    background_color: "#0a0a0b",
+    theme_color: "#0a0a0b",
+    lang: "so",
+    categories: ["education"],
+    icons: [
+      { src: "/pwa-icon/192?v=2", sizes: "192x192", type: "image/png", purpose: "any" },
+      { src: "/pwa-icon/512?v=2", sizes: "512x512", type: "image/png", purpose: "any" },
+      { src: "/pwa-icon/512?maskable=1&v=2", sizes: "512x512", type: "image/png", purpose: "maskable" },
+    ],
+  };
+
+  return NextResponse.json(manifest, {
+    headers: {
+      "Content-Type": "application/manifest+json; charset=utf-8",
+    },
+  });
+}

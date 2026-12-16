@@ -11,7 +11,14 @@ export interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
 }
 
-export const INSTALLED_KEY = "cn251_app_installed";
+export function getInstalledKey(pathname?: string | null): string {
+  const p =
+    pathname ??
+    (typeof window !== "undefined" ? window.location.pathname : "/");
+  if (p.startsWith("/admin")) return "cn251_app_installed_admin";
+  if (p.startsWith("/teacher")) return "cn251_app_installed_teacher";
+  return "cn251_app_installed_student";
+}
 
 type State = {
   installed: boolean;
@@ -44,14 +51,14 @@ export const installStore = {
   getDeferred: () => deferred,
   markInstalled() {
     try {
-      localStorage.setItem(INSTALLED_KEY, "1");
+      localStorage.setItem(getInstalledKey(), "1");
     } catch {}
     deferred = null;
     installStore.set({ installed: true, open: false, canPrompt: false });
   },
   markNotInstalled() {
     try {
-      localStorage.removeItem(INSTALLED_KEY);
+      localStorage.removeItem(getInstalledKey());
     } catch {}
     installStore.set({ installed: false });
   },
@@ -68,9 +75,9 @@ export function isStandalone(): boolean {
   );
 }
 
-export function readInstalledFlag(): boolean {
+export function readInstalledFlag(pathname?: string | null): boolean {
   try {
-    return localStorage.getItem(INSTALLED_KEY) === "1";
+    return localStorage.getItem(getInstalledKey(pathname)) === "1";
   } catch {
     return false;
   }
