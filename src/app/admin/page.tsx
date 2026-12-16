@@ -107,6 +107,7 @@ export default function AdminDashboardPage() {
     const expectedPin = data?.admin_pin || "9999";
     if (pinInput.trim() === expectedPin) {
       sessionStorage.setItem("cn251_admin_auth", "true");
+      window.dispatchEvent(new Event("cn251-role-change"));
       setAuthenticated(true);
       await loadAll();
     } else {
@@ -335,6 +336,7 @@ export default function AdminDashboardPage() {
             <button
               onClick={() => {
                 sessionStorage.removeItem("cn251_admin_auth");
+                window.dispatchEvent(new Event("cn251-role-change"));
                 setAuthenticated(false);
               }}
               className="btn btn-ghost btn-sm"

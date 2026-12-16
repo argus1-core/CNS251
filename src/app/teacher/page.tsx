@@ -98,6 +98,7 @@ export default function TeacherPortalPage() {
 
     sessionStorage.setItem("cn251_teacher_id", data.id);
     sessionStorage.setItem("cn251_teacher_name", data.name);
+    window.dispatchEvent(new Event("cn251-role-change"));
     setTeacher(data);
     setLessonTitle(`Dib u Eegis: ${data.subject}`);
     await loadTeacherData(data.id);
@@ -158,6 +159,7 @@ export default function TeacherPortalPage() {
   const handleLogout = () => {
     sessionStorage.removeItem("cn251_teacher_id");
     sessionStorage.removeItem("cn251_teacher_name");
+    window.dispatchEvent(new Event("cn251-role-change"));
     setTeacher(null);
     setPin("");
   };

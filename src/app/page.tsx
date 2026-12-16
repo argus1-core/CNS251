@@ -16,6 +16,7 @@ import MaintenanceScreen from "@/components/MaintenanceScreen";
 import SupabaseSetupBanner from "@/components/SupabaseSetupBanner";
 import Brand from "@/components/Brand";
 import { InstallButton } from "@/components/InstallPrompt";
+import { NavLinks } from "@/components/SiteNav";
 
 export default function StudentHomePage() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -125,6 +126,7 @@ export default function StudentHomePage() {
           <Brand name="CNS251" sub="Fasalka Live" />
 
           <div className="flex items-center gap-2">
+            <NavLinks exclude={[]} />
             <span className="chip hidden lg:inline-flex">
               {liveMeetings.length > 0 ? (
                 <>
