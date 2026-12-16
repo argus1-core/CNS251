@@ -47,11 +47,6 @@ export default function InstallPrompt() {
 
   // Never interrupt a live lesson.
   const suppressed = pathname?.startsWith("/room/");
-  const appLabel = pathname?.startsWith("/admin")
-    ? "CNS251 Admin"
-    : pathname?.startsWith("/teacher")
-      ? "CNS251 Macalin"
-      : "CNS251";
 
   useEffect(() => {
     setPlatform(detectPlatform());
@@ -196,7 +191,7 @@ export default function InstallPrompt() {
                 <div>
                   <p className="eyebrow mb-1">App-ka rasmiga ah</p>
                   <h2 id="install-title" className="text-xl font-semibold tracking-tight text-ink">
-                    Soo dagso {appLabel}
+                    Soo dagso CNS251
                   </h2>
                 </div>
               </div>
@@ -229,7 +224,7 @@ export default function InstallPrompt() {
               </p>
             </>
           ) : (
-            <Guide platform={platform} appLabel={appLabel} onBack={() => setShowGuide(false)} onDone={snooze} />
+            <Guide platform={platform} onBack={() => setShowGuide(false)} onDone={snooze} />
           )}
         </div>
       </div>
@@ -253,12 +248,10 @@ function Benefit({ icon, title, text }: { icon: React.ReactNode; title: string; 
 
 function Guide({
   platform,
-  appLabel,
   onBack,
   onDone,
 }: {
   platform: Platform;
-  appLabel: string;
   onBack: () => void;
   onDone: () => void;
 }) {
@@ -277,7 +270,7 @@ function Guide({
           ]
         : [
             { icon: <Download className="h-4 w-4" />, text: <>Riix astaanta <b className="text-ink">Install</b> ee ku taal address bar-ka (Chrome / Edge).</> },
-            { icon: <MoreVertical className="h-4 w-4" />, text: <>Ama fur menu-ga <b className="text-ink">⋮</b> → <b className="text-ink">Install {appLabel}</b>.</> },
+            { icon: <MoreVertical className="h-4 w-4" />, text: <>Ama fur menu-ga <b className="text-ink">⋮</b> → <b className="text-ink">Install CNS251</b>.</> },
             { icon: <Check className="h-4 w-4" />, text: <>Xaqiiji — app-ku wuxuu ka furmi doonaa daaqad gaar ah.</> },
           ];
 
