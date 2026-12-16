@@ -284,10 +284,9 @@ export default function StudentHomePage() {
           <section>
             <SectionHeader title="Casharadii ugu dambeeyay" />
             <div className="card overflow-hidden">
-              <div className="hidden grid-cols-[1.6fr_1fr_0.7fr_0.7fr_0.8fr] gap-4 border-b border-line px-6 py-3 text-xs font-medium text-ink-3 md:grid">
+              <div className="hidden grid-cols-[1.6fr_1fr_0.7fr_0.8fr] gap-4 border-b border-line px-6 py-3 text-xs font-medium text-ink-3 md:grid">
                 <span>Casharka</span>
                 <span>Macalinka</span>
-                <span>Mudada</span>
                 <span>Arday</span>
                 <span className="text-right">Taariikh</span>
               </div>
@@ -295,7 +294,7 @@ export default function StudentHomePage() {
                 {recentMeetings.map((m) => (
                   <li
                     key={m.id}
-                    className="grid grid-cols-2 gap-x-4 gap-y-1 px-5 py-4 transition-colors hover:bg-surface-2 md:grid-cols-[1.6fr_1fr_0.7fr_0.7fr_0.8fr] md:items-center md:px-6"
+                    className="grid grid-cols-2 gap-x-4 gap-y-1 px-5 py-4 transition-colors hover:bg-surface-2 md:grid-cols-[1.6fr_1fr_0.7fr_0.8fr] md:items-center md:px-6"
                   >
                     <div className="col-span-2 min-w-0 md:col-span-1">
                       <p className="truncate text-sm font-medium text-ink">{m.title}</p>
@@ -303,14 +302,10 @@ export default function StudentHomePage() {
                     </div>
                     <p className="text-sm text-ink-2 md:block">{m.teacher_name}</p>
                     <p className="text-right font-mono text-xs text-ink-2 md:text-left md:text-sm">
-                      {m.duration_minutes}
-                      <span className="ml-1 font-sans text-ink-3">daq</span>
-                    </p>
-                    <p className="font-mono text-xs text-ink-2 md:text-sm">
                       {m.peak_viewers}
                       <span className="ml-1 font-sans text-ink-3">arday</span>
                     </p>
-                    <p className="text-right text-xs text-ink-3">
+                    <p className="col-span-2 text-right text-xs text-ink-3 md:col-span-1">
                       {new Date(m.started_at).toLocaleDateString("so-SO")}
                     </p>
                   </li>
