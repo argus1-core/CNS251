@@ -31,6 +31,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
 } from "lucide-react";
+import type { Room as LkRoom, RemoteVideoTrack } from "livekit-client";
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import { Meeting } from "@/types/database";
 
@@ -57,6 +58,11 @@ const ICE_CONFIG: RTCConfiguration = (() => {
   }
   return { iceServers };
 })();
+
+// Media server (SFU) like Google Meet / Zoom. When set, video, sound and
+// screen share go through LiveKit; otherwise the peer-to-peer path is used.
+const SFU_URL = process.env.NEXT_PUBLIC_LIVEKIT_URL || "";
+const USE_SFU = Boolean(SFU_URL);
 
 const makeId = () =>
   typeof crypto !== "undefined" && crypto.randomUUID
@@ -184,6 +190,8 @@ export default function LiveRoomPage() {
     Map<string, { video: RTCRtpSender; mic: RTCRtpSender; sys: RTCRtpSender }>
   >(new Map());
   const studentMicSenderRef = useRef<RTCRtpSender | null>(null);
+  const sfuRoomRef = useRef<LkRoom | null>(null);
+  const sfuVideoTrackRef = useRef<RemoteVideoTrack | null>(null);
   const sessionIdsRef = useRef<Map<string, string>>(new Map());
   const hostPresentRef = useRef(false);
   const lastJoinAtRef = useRef(0);
@@ -323,6 +331,7 @@ export default function LiveRoomPage() {
     localMicStreamRef.current?.getTracks().forEach((t) => t.stop());
     pcsRef.current.forEach((pc) => pc.close());
     pcsRef.current.clear();
+    sfuRoomRef.current?.disconnect();
 
     if (isHost && isSupabaseConfigured && meeting) {
       const supabase = getSupabase();
@@ -622,6 +631,7 @@ export default function LiveRoomPage() {
     };
 
     channel.on("broadcast", { event: "webrtc-signal" }, async ({ payload }) => {
+      if (USE_SFU) return; // media goes through the SFU instead
       if (payload.to !== myPeerId && payload.to !== "all") return;
       const from = payload.from as string;
 
@@ -742,12 +752,12 @@ export default function LiveRoomPage() {
         const host = list.find((p) => p.role === "teacher");
         const present = Boolean(host);
         setHostPresent(present);
-        setHostVideo(Boolean(host?.video));
-        if (present && !hostPresentRef.current) {
+        if (!USE_SFU) setHostVideo(Boolean(host?.video));
+        if (!USE_SFU && present && !hostPresentRef.current) {
           // Teacher (re)appeared — e.g. joined after us or reloaded the page.
           requestJoin(200 + Math.random() * 1000);
         }
-        if (!present && hostPresentRef.current) {
+        if (!USE_SFU && !present && hostPresentRef.current) {
           closePeer("host");
           setHasRemoteVideo(false);
           setConnState("new");
@@ -760,12 +770,12 @@ export default function LiveRoomPage() {
       if (status === "SUBSCRIBED") {
         subscribedRef.current = true;
         await channel.track(presencePayload());
-        if (!isHost) requestJoin(0);
+        if (!isHost && !USE_SFU) requestJoin(0);
       }
     });
 
     // Student watchdog: if the link is missing, failed or stuck, ask again.
-    const watchdog = isHost
+    const watchdog = isHost || USE_SFU
       ? null
       : setInterval(() => {
           if (!hostPresentRef.current) return;
@@ -794,6 +804,192 @@ export default function LiveRoomPage() {
     // spawnReaction is stable (only uses setState)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [joined, isHost, meetingId, presencePayload, pushMessage, pushSystem, attachAudio, detachAudio]);
+
+  // 6b. SFU media (LiveKit), used when NEXT_PUBLIC_LIVEKIT_URL is set.
+  // Like Google Meet / Zoom: the teacher uploads ONE copy of screen, camera and
+  // sound to the media server, which forwards it to every student in the
+  // quality each student's connection can take (simulcast + adaptive stream).
+  // Chat and presence keep running over Supabase above.
+  const syncSfuTracks = useCallback(async () => {
+    const room = sfuRoomRef.current;
+    if (!room) return;
+    const lk = await import("livekit-client");
+    const S = lk.Track.Source;
+    const lp = room.localParticipant;
+    const screen = localScreenStreamRef.current;
+    const want: { source: (typeof S)[keyof typeof S]; track: MediaStreamTrack | null; opts: object }[] =
+      isHost
+        ? [
+            {
+              source: S.ScreenShare,
+              track: screen?.getVideoTracks()[0] || null,
+              opts: {
+                // 4K text, ~8 Mbps once; weaker students get 1080p/720p layers.
+                videoEncoding: { maxBitrate: 8_000_000, maxFramerate: 30 },
+                simulcast: true,
+                screenShareSimulcastLayers: [lk.ScreenSharePresets.h1080fps15, lk.ScreenSharePresets.h720fps15],
+                degradationPreference: "maintain-resolution",
+              },
+            },
+            {
+              source: S.ScreenShareAudio,
+              track: screen?.getAudioTracks()[0] || null,
+              opts: { audioPreset: lk.AudioPresets.musicHighQualityStereo, dtx: false, red: true },
+            },
+            {
+              source: S.Camera,
+              track: localCamStreamRef.current?.getVideoTracks()[0] || null,
+              opts: { videoEncoding: { maxBitrate: 2_500_000, maxFramerate: 30 }, simulcast: true },
+            },
+            {
+              source: S.Microphone,
+              track: localMicStreamRef.current?.getAudioTracks()[0] || null,
+              opts: { audioPreset: lk.AudioPresets.musicHighQuality, dtx: false, red: true },
+            },
+          ]
+        : [
+            {
+              source: S.Microphone,
+              track: localMicStreamRef.current?.getAudioTracks()[0] || null,
+              opts: { audioPreset: lk.AudioPresets.speech, dtx: true, red: true },
+            },
+          ];
+
+    for (const w of want) {
+      const pub = lp.getTrackPublication(w.source);
+      const current = pub?.track?.mediaStreamTrack || null;
+      if (current === w.track) continue;
+      if (pub?.track) await lp.unpublishTrack(pub.track, false).catch(() => {});
+      if (w.track) {
+        await lp
+          .publishTrack(w.track, { source: w.source, ...w.opts })
+          .catch((e) => console.warn("[sfu] publish failed", w.source, e));
+      }
+    }
+  }, [isHost]);
+
+  // Show the teacher's screen (preferred) or camera on the main stage.
+  const refreshSfuVideo = useCallback(async () => {
+    const room = sfuRoomRef.current;
+    if (!room || isHost) return;
+    const lk = await import("livekit-client");
+    const host = room.remoteParticipants.get("host");
+    const track = (host?.getTrackPublication(lk.Track.Source.ScreenShare)?.videoTrack ||
+      host?.getTrackPublication(lk.Track.Source.Camera)?.videoTrack ||
+      null) as RemoteVideoTrack | null;
+    const el = mainVideoRef.current;
+    if (!el) return;
+    if (sfuVideoTrackRef.current && sfuVideoTrackRef.current !== track) {
+      sfuVideoTrackRef.current.detach(el);
+    }
+    sfuVideoTrackRef.current = track;
+    if (track) {
+      track.attach(el);
+      el.muted = true;
+      el.play().catch(() => {});
+    }
+    setHasRemoteVideo(Boolean(track));
+    setHostVideo(Boolean(track));
+  }, [isHost]);
+
+  useEffect(() => {
+    if (!USE_SFU || !joined || !meetingId) return;
+    let stopped = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = async () => {
+      if (stopped) return;
+      setConnState("connecting");
+      try {
+        const lk = await import("livekit-client");
+        const res = await fetch("/api/livekit-token", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            meetingId,
+            identity: isHost ? "host" : peerIdRef.current,
+            name: userNameRef.current,
+            teacherId: isHost ? sessionStorage.getItem("cn251_teacher_id") : undefined,
+          }),
+        });
+        if (!res.ok) throw new Error(`token ${res.status}`);
+        const { token, url } = (await res.json()) as { token: string; url?: string };
+
+        const room = new lk.Room({ adaptiveStream: true, dynacast: true });
+        const audioKey = (identity: string, sid: string) => `sfu:${identity}:${sid}`;
+
+        room
+          .on(lk.RoomEvent.TrackSubscribed, (track, pub, participant) => {
+            if (track.kind === lk.Track.Kind.Audio) {
+              attachAudio(audioKey(participant.identity, pub.trackSid), track.mediaStreamTrack);
+            } else {
+              refreshSfuVideo();
+            }
+          })
+          .on(lk.RoomEvent.TrackUnsubscribed, (track, pub, participant) => {
+            if (track.kind === lk.Track.Kind.Audio) {
+              detachAudio(audioKey(participant.identity, pub.trackSid));
+            } else {
+              refreshSfuVideo();
+            }
+          })
+          .on(lk.RoomEvent.ParticipantDisconnected, () => refreshSfuVideo())
+          .on(lk.RoomEvent.ConnectionStateChanged, (state) => {
+            if (state === lk.ConnectionState.Connected) setConnState("connected");
+            else if (state === lk.ConnectionState.Reconnecting || state === lk.ConnectionState.SignalReconnecting)
+              setConnState("disconnected");
+            else if (state === lk.ConnectionState.Connecting) setConnState("connecting");
+          })
+          .on(lk.RoomEvent.Disconnected, () => {
+            if (sfuRoomRef.current === room) sfuRoomRef.current = null;
+            detachAudio("sfu:");
+            setHasRemoteVideo(false);
+            if (!stopped) {
+              setConnState("failed");
+              retryTimer = setTimeout(connect, 3000);
+            }
+          });
+
+        await room.connect(url || SFU_URL, token);
+        if (stopped) {
+          room.disconnect();
+          return;
+        }
+        sfuRoomRef.current = room;
+        setConnState("connected");
+        await syncSfuTracks();
+        await refreshSfuVideo();
+      } catch (err) {
+        console.warn("[sfu] connect failed", err);
+        if (!stopped) {
+          setConnState("failed");
+          retryTimer = setTimeout(connect, 4000);
+        }
+      }
+    };
+
+    connect();
+    return () => {
+      stopped = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      sfuRoomRef.current?.disconnect();
+      sfuRoomRef.current = null;
+      detachAudio("sfu:");
+    };
+  }, [joined, isHost, meetingId, attachAudio, detachAudio, syncSfuTracks, refreshSfuVideo]);
+
+  // After any local mic / camera / screen change, send it to the students.
+  const pushMediaChange = () => {
+    if (USE_SFU) {
+      syncSfuTracks().catch((e) => console.warn("[sfu] sync failed", e));
+      return;
+    }
+    if (isHost) applyHostTracks();
+    else
+      studentMicSenderRef.current
+        ?.replaceTrack(localMicStreamRef.current?.getAudioTracks()[0] || null)
+        .catch(() => {});
+  };
 
   // Re-announce presence when the name or hand changes — without reconnecting video.
   useEffect(() => {
@@ -889,16 +1085,13 @@ export default function LiveRoomPage() {
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
+            channelCount: 1,
+            sampleRate: 48000,
           },
         });
         localMicStreamRef.current = stream;
         setMicOn(true);
-        // Swap the track into the existing mic channel — no renegotiation.
-        if (isHost) applyHostTracks();
-        else
-          studentMicSenderRef.current
-            ?.replaceTrack(stream.getAudioTracks()[0] || null)
-            .catch(() => {});
+        pushMediaChange();
         unlockAudio(); // this click is a user gesture
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
@@ -912,8 +1105,7 @@ export default function LiveRoomPage() {
       localMicStreamRef.current?.getTracks().forEach((t) => t.stop());
       localMicStreamRef.current = null;
       setMicOn(false);
-      if (isHost) applyHostTracks();
-      else studentMicSenderRef.current?.replaceTrack(null).catch(() => {});
+      pushMediaChange();
     }
   };
 
@@ -936,7 +1128,7 @@ export default function LiveRoomPage() {
         }
         localCamStreamRef.current = stream;
         setCamOn(true);
-        applyHostTracks();
+        pushMediaChange();
         announce();
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
@@ -950,7 +1142,7 @@ export default function LiveRoomPage() {
       localCamStreamRef.current?.getTracks().forEach((t) => t.stop());
       localCamStreamRef.current = null;
       setCamOn(false);
-      applyHostTracks();
+      pushMediaChange();
       announce();
     }
   };
@@ -972,11 +1164,17 @@ export default function LiveRoomPage() {
             video: {
               // 1080p keeps text sharp while the teacher's PC can still encode
               // one copy per student; 4K per student overloaded the uplink.
-              width: { ideal: 1920, max: 1920 },
-              height: { ideal: 1080, max: 1080 },
-              frameRate: { ideal: 20, max: 30 },
+              width: USE_SFU ? { ideal: 3840 } : { ideal: 1920, max: 1920 },
+              height: USE_SFU ? { ideal: 2160 } : { ideal: 1080, max: 1080 },
+              frameRate: USE_SFU ? { ideal: 30, max: 30 } : { ideal: 20, max: 30 },
             },
-            audio: true,
+            // System / tab sound as-is (no voice filters on music or videos).
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+            systemAudio: "include",
             // Hide this lesson tab from the picker so it can't share itself.
             selfBrowserSurface: "exclude",
             surfaceSwitching: "include",
@@ -998,7 +1196,7 @@ export default function LiveRoomPage() {
             setScreenOn(false);
             setShowSelfPreview(false);
             setShareSurface("");
-            applyHostTracks();
+            pushMediaChange();
             announce();
           };
         }
@@ -1010,7 +1208,7 @@ export default function LiveRoomPage() {
         setShowSelfPreview(false);
         localScreenStreamRef.current = stream;
         setScreenOn(true);
-        applyHostTracks();
+        pushMediaChange();
         announce();
       } catch (err) {
         const name = err instanceof Error ? err.name : "";
@@ -1028,7 +1226,7 @@ export default function LiveRoomPage() {
       setScreenOn(false);
       setShowSelfPreview(false);
       setShareSurface("");
-      applyHostTracks();
+      pushMediaChange();
       announce();
     }
   };

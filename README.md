@@ -11,7 +11,7 @@ Web app for live review lessons between teachers and students: high-quality scre
 
 ## Tech stack
 
-Next.js 15 (App Router) · React 19 · Tailwind CSS 4 · Supabase (database + realtime) · WebRTC
+Next.js 15 (App Router) · React 19 · Tailwind CSS 4 · Supabase (database + realtime) · LiveKit SFU / WebRTC
 
 ## Getting started
 
@@ -23,6 +23,7 @@ npm run dev
 
 1. Create a Supabase project and run `supabase_schema.sql` in the SQL Editor.
 2. Put `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in `.env.local`.
+   For Meet-style media (4K screen share, HQ audio, many students), also set `NEXT_PUBLIC_LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` from a [LiveKit Cloud](https://cloud.livekit.io) project. Without them the room falls back to peer-to-peer (1080p, best for small classes).
 3. Open http://localhost:3000.
 
 > Change the default admin and teacher PINs from the admin dashboard after setup.
@@ -38,4 +39,4 @@ npm run dev
 
 ## Deploy
 
-Deploy to Vercel (or any Node host) and add the two Supabase env vars. The install prompt requires HTTPS in production.
+Deploy to Vercel or Cloudflare Pages and add the Supabase env vars (and the LiveKit ones for SFU media). The install prompt requires HTTPS in production.
