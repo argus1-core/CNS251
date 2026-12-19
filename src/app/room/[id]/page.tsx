@@ -34,12 +34,52 @@ import {
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import { Meeting } from "@/types/database";
 
-const ICE_SERVERS: RTCConfiguration = {
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" },
-  ],
-};
+// STUN alone fails behind strict mobile/carrier NATs. Add a TURN relay with
+// NEXT_PUBLIC_TURN_URLS (comma-separated), NEXT_PUBLIC_TURN_USERNAME and
+// NEXT_PUBLIC_TURN_CREDENTIAL at build time.
+const ICE_CONFIG: RTCConfiguration = (() => {
+  const iceServers: RTCIceServer[] = [
+    {
+      urls: [
+        "stun:stun.l.google.com:19302",
+        "stun:stun1.l.google.com:19302",
+        "stun:stun.cloudflare.com:3478",
+      ],
+    },
+  ];
+  const turn = process.env.NEXT_PUBLIC_TURN_URLS;
+  if (turn) {
+    iceServers.push({
+      urls: turn.split(",").map((u) => u.trim()).filter(Boolean),
+      username: process.env.NEXT_PUBLIC_TURN_USERNAME,
+      credential: process.env.NEXT_PUBLIC_TURN_CREDENTIAL,
+    });
+  }
+  return { iceServers };
+})();
+
+const makeId = () =>
+  typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : Math.random().toString(36).slice(2);
+
+// Wait until ICE candidates are gathered (or a short timeout) so the offer or
+// answer goes out complete in one message.
+function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2500) {
+  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      pc.removeEventListener("icegatheringstatechange", check);
+      clearTimeout(timer);
+      resolve();
+    };
+    const check = () => {
+      if (pc.iceGatheringState === "complete") done();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    pc.addEventListener("icegatheringstatechange", check);
+  });
+}
 
 const REACTIONS = ["❤️", "🔥", "👏", "😂", "💯"];
 
@@ -74,6 +114,7 @@ interface Participant {
   role: "teacher" | "student";
   handRaised?: boolean;
   guest?: boolean;
+  video?: boolean;
 }
 
 interface FloatingReaction {
@@ -137,8 +178,19 @@ export default function LiveRoomPage() {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
-  const remoteAudioStreamRef = useRef<MediaStream | null>(null);
+  const audioBoxRef = useRef<HTMLDivElement | null>(null);
+  const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const hostSendersRef = useRef<
+    Map<string, { video: RTCRtpSender; mic: RTCRtpSender; sys: RTCRtpSender }>
+  >(new Map());
+  const studentMicSenderRef = useRef<RTCRtpSender | null>(null);
+  const sessionIdsRef = useRef<Map<string, string>>(new Map());
+  const hostPresentRef = useRef(false);
+  const lastJoinAtRef = useRef(0);
+  const badSinceRef = useRef<number | null>(null);
+  const [hostPresent, setHostPresent] = useState(false);
+  const [hostVideo, setHostVideo] = useState(false);
+  const [connState, setConnState] = useState<string>("new");
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -150,7 +202,9 @@ export default function LiveRoomPage() {
   const channelRef = useRef<ReturnType<ReturnType<typeof getSupabase>["channel"]> | null>(null);
   const subscribedRef = useRef(false);
   const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
-  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const pendingIceRef = useRef<Map<string, { sid: string; candidate: RTCIceCandidateInit }[]>>(
+    new Map()
+  );
   const localCamStreamRef = useRef<MediaStream | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
   const localMicStreamRef = useRef<MediaStream | null>(null);
@@ -353,65 +407,59 @@ export default function LiveRoomPage() {
     }
   };
 
-  // 5. Attach active streams to Host's peer connections
-  const syncHostTracksToPeer = useCallback((pc: RTCPeerConnection) => {
-    pc.getSenders().forEach((sender) => {
-      try {
-        pc.removeTrack(sender);
-      } catch {
-        // ignore
-      }
+  // 5. Media plumbing.
+  // Teacher → each student uses ONE fixed set of transceivers:
+  //   [0] video (screen or camera)  [1] teacher mic ⇄ student mic  [2] screen/system audio
+  // Turning camera / screen / mic on or off only swaps tracks with replaceTrack(),
+  // so the connection is never renegotiated (renegotiation races were what broke
+  // video and sound mid-lesson).
+  const currentHostTracks = () => ({
+    video:
+      localScreenStreamRef.current?.getVideoTracks()[0] ||
+      localCamStreamRef.current?.getVideoTracks()[0] ||
+      null,
+    mic: localMicStreamRef.current?.getAudioTracks()[0] || null,
+    sys: localScreenStreamRef.current?.getAudioTracks()[0] || null,
+  });
+
+  const applyHostTracks = useCallback(() => {
+    const t = currentHostTracks();
+    hostSendersRef.current.forEach((s) => {
+      s.video.replaceTrack(t.video).catch(() => {});
+      s.mic.replaceTrack(t.mic).catch(() => {});
+      s.sys.replaceTrack(t.sys).catch(() => {});
     });
-
-    // Prefer 4K screen share as primary video track
-    if (localScreenStreamRef.current) {
-      localScreenStreamRef.current.getTracks().forEach((track) => {
-        if (track.kind === "video") {
-          track.contentHint = "detail";
-        }
-        const sender = pc.addTrack(track, localScreenStreamRef.current!);
-        if (track.kind === "video") {
-          const params = sender.getParameters();
-          if (!params.encodings) params.encodings = [{}];
-          params.encodings[0].maxBitrate = 10_000_000; // 10 Mbps for crisp 4K
-          sender.setParameters(params).catch(() => {});
-        }
-      });
-    } else if (localCamStreamRef.current) {
-      localCamStreamRef.current.getTracks().forEach((track) => {
-        pc.addTrack(track, localCamStreamRef.current!);
-      });
-    }
-
-    if (localMicStreamRef.current) {
-      localMicStreamRef.current.getAudioTracks().forEach((track) => {
-        pc.addTrack(track, localMicStreamRef.current!);
-      });
-    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const renegotiateAllPeers = useCallback(async () => {
-    if (!channelRef.current) return;
-    for (const [remotePeerId, pc] of pcsRef.current.entries()) {
-      try {
-        syncHostTracksToPeer(pc);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        channelRef.current.send({
-          type: "broadcast",
-          event: "webrtc-signal",
-          payload: {
-            type: "offer",
-            to: remotePeerId,
-            from: "host",
-            sdp: offer,
-          },
-        });
-      } catch {
-        // Ignore stale peer so remaining students still receive the stream
+  // One <audio> element per remote audio track: a single element holding
+  // several audio tracks only plays one of them in some browsers.
+  const detachAudio = useCallback((prefix: string) => {
+    audioElsRef.current.forEach((el, key) => {
+      if (key.startsWith(prefix)) {
+        el.srcObject = null;
+        el.remove();
+        audioElsRef.current.delete(key);
       }
-    }
-  }, [syncHostTracksToPeer]);
+    });
+  }, []);
+
+  const attachAudio = useCallback(
+    (key: string, track: MediaStreamTrack) => {
+      detachAudio(key);
+      const el = document.createElement("audio");
+      el.autoplay = true;
+      el.setAttribute("playsinline", "");
+      el.srcObject = new MediaStream([track]);
+      (audioBoxRef.current || document.body).appendChild(el);
+      audioElsRef.current.set(key, el);
+      el.play()
+        .then(() => setAudioBlocked(false))
+        .catch(() => setAudioBlocked(true));
+      track.addEventListener("ended", () => detachAudio(key));
+    },
+    [detachAudio]
+  );
 
   const presencePayload = useCallback(
     () => ({
@@ -419,11 +467,21 @@ export default function LiveRoomPage() {
       role: isHost ? "teacher" : "student",
       handRaised: handRaisedRef.current,
       guest: !isHost && !userNameRef.current,
+      // Students use this to know whether there is a picture to show.
+      video: isHost
+        ? Boolean(localScreenStreamRef.current || localCamStreamRef.current)
+        : undefined,
     }),
     [isHost]
   );
 
-  // 6. Initialize Supabase Realtime Signaling & Presence
+  const announce = useCallback(() => {
+    if (channelRef.current && subscribedRef.current) {
+      channelRef.current.track(presencePayload()).catch(() => {});
+    }
+  }, [presencePayload]);
+
+  // 6. Supabase Realtime: signaling, presence, chat
   useEffect(() => {
     if (!joined || !isSupabaseConfigured || !meetingId) return;
 
@@ -431,6 +489,7 @@ export default function LiveRoomPage() {
     const myPeerId = isHost ? "host" : peerIdRef.current;
     firstSyncRef.current = true;
     prevPresenceRef.current = new Map();
+    hostPresentRef.current = false;
 
     const channel = supabase.channel(`room-${meetingId}`, {
       config: {
@@ -440,146 +499,180 @@ export default function LiveRoomPage() {
     });
     channelRef.current = channel;
 
-    const createPeerConnection = (targetId: string) => {
-      const pc = new RTCPeerConnection(ICE_SERVERS);
+    // Descriptions already carry every candidate gathered before they were
+    // sent; only later candidates are trickled, which keeps message count low.
+    const described = new WeakSet<RTCPeerConnection>();
 
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          channel.send({
-            type: "broadcast",
-            event: "webrtc-signal",
-            payload: {
-              type: "ice-candidate",
-              to: targetId,
-              from: myPeerId,
-              candidate: event.candidate,
-            },
-          });
+    const signal = (payload: Record<string, unknown>) =>
+      channel.send({
+        type: "broadcast",
+        event: "webrtc-signal",
+        payload: { ...payload, from: myPeerId },
+      });
+
+    const closePeer = (peerId: string) => {
+      const pc = pcsRef.current.get(peerId);
+      if (pc) {
+        pc.onicecandidate = null;
+        pc.ontrack = null;
+        pc.onconnectionstatechange = null;
+        pc.close();
+      }
+      pcsRef.current.delete(peerId);
+      hostSendersRef.current.delete(peerId);
+      sessionIdsRef.current.delete(peerId);
+      pendingIceRef.current.delete(peerId);
+      detachAudio(`${peerId}:`);
+      if (!isHost && peerId === "host") studentMicSenderRef.current = null;
+    };
+
+    const newPc = (peerId: string, sid: string) => {
+      const pc = new RTCPeerConnection(ICE_CONFIG);
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate && described.has(pc)) {
+          signal({ type: "ice-candidate", to: peerId, sid, candidate: e.candidate.toJSON() });
         }
       };
 
-      pc.ontrack = (event) => {
-        const [stream] = event.streams;
-
-        if (!isHost) {
-          // Student receives teacher's 4K screen or camera
-          if (event.track.kind === "video" && mainVideoRef.current) {
-            mainVideoRef.current.srcObject = stream || new MediaStream([event.track]);
-            mainVideoRef.current.play().catch(() => {});
-            setHasRemoteVideo(true);
-          }
-          if (event.track.kind === "audio") {
-            if (!remoteAudioStreamRef.current) {
-              remoteAudioStreamRef.current = new MediaStream();
-            }
-            remoteAudioStreamRef.current.getAudioTracks().forEach((t) => {
-              if (t.readyState === "ended" || t.id === event.track.id) {
-                remoteAudioStreamRef.current?.removeTrack(t);
-              }
-            });
-            remoteAudioStreamRef.current.addTrack(event.track);
-            if (remoteAudioRef.current) {
-              remoteAudioRef.current.srcObject = remoteAudioStreamRef.current;
-              remoteAudioRef.current.muted = false;
-              remoteAudioRef.current.volume = 1;
-              remoteAudioRef.current
-                .play()
-                .then(() => setAudioBlocked(false))
-                .catch(() => setAudioBlocked(true));
-            }
-          }
-        } else {
-          // Teacher receives student mic audio
-          if (event.track.kind === "audio") {
-            const audioEl = new Audio();
-            audioEl.srcObject = stream || new MediaStream([event.track]);
-            audioEl.autoplay = true;
-            audioEl.play().catch(() => {});
-          }
+      pc.ontrack = (e) => {
+        const track = e.track;
+        if (track.kind === "audio") {
+          attachAudio(`${peerId}:${track.id}`, track);
+          return;
+        }
+        if (!isHost && mainVideoRef.current) {
+          mainVideoRef.current.srcObject = new MediaStream([track]);
+          mainVideoRef.current.play().catch(() => {});
+          setHasRemoteVideo(true);
         }
       };
 
-      pcsRef.current.set(targetId, pc);
+      pc.onconnectionstatechange = () => {
+        if (pcsRef.current.get(peerId) !== pc) return;
+        if (!isHost) setConnState(pc.connectionState);
+        // Teacher drops dead links; the student's watchdog asks again.
+        if (isHost && pc.connectionState === "failed") closePeer(peerId);
+      };
+
+      pcsRef.current.set(peerId, pc);
+      sessionIdsRef.current.set(peerId, sid);
       return pc;
+    };
+
+    const flushIce = async (peerId: string, pc: RTCPeerConnection, sid: string) => {
+      const queued = pendingIceRef.current.get(peerId) || [];
+      pendingIceRef.current.delete(peerId);
+      for (const q of queued) {
+        if (q.sid !== sid) continue;
+        await pc.addIceCandidate(q.candidate).catch(() => {});
+      }
+    };
+
+    const sendDescription = async (
+      pc: RTCPeerConnection,
+      peerId: string,
+      sid: string,
+      type: "offer" | "answer"
+    ) => {
+      await waitForIceGathering(pc);
+      if (pcsRef.current.get(peerId) !== pc || !pc.localDescription) return;
+      described.add(pc);
+      signal({
+        type,
+        to: peerId,
+        sid,
+        sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp },
+      });
+    };
+
+    // Teacher: (re)build the link to one student from scratch.
+    const offerToStudent = async (studentId: string) => {
+      closePeer(studentId);
+      const sid = makeId();
+      const pc = newPc(studentId, sid);
+      const sendEncodings = [{ maxBitrate: 2_500_000, maxFramerate: 30 }];
+      const video = pc.addTransceiver("video", { direction: "sendonly", sendEncodings }).sender;
+      const mic = pc.addTransceiver("audio", { direction: "sendrecv" }).sender;
+      const sys = pc.addTransceiver("audio", { direction: "sendonly" }).sender;
+      hostSendersRef.current.set(studentId, { video, mic, sys });
+      const t = currentHostTracks();
+      await Promise.all([
+        video.replaceTrack(t.video),
+        mic.replaceTrack(t.mic),
+        sys.replaceTrack(t.sys),
+      ]).catch(() => {});
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await sendDescription(pc, studentId, sid, "offer");
+      } catch {
+        closePeer(studentId);
+      }
+    };
+
+    // Student: ask the teacher for a (fresh) link, at most once every 3 s.
+    const requestJoin = (delay = 0) => {
+      setTimeout(() => {
+        if (!subscribedRef.current) return;
+        if (Date.now() - lastJoinAtRef.current < 3000) return;
+        lastJoinAtRef.current = Date.now();
+        signal({ type: "student-join", to: "host" });
+      }, delay);
     };
 
     channel.on("broadcast", { event: "webrtc-signal" }, async ({ payload }) => {
       if (payload.to !== myPeerId && payload.to !== "all") return;
+      const from = payload.from as string;
 
-      if (payload.type === "student-join" && isHost) {
-        let pc = pcsRef.current.get(payload.from);
-        if (!pc) pc = createPeerConnection(payload.from);
-        syncHostTracksToPeer(pc);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        channel.send({
-          type: "broadcast",
-          event: "webrtc-signal",
-          payload: {
-            type: "offer",
-            to: payload.from,
-            from: "host",
-            sdp: offer,
-          },
-        });
-        // Late joiners see the recent conversation instead of an empty chat.
-        const history = messagesRef.current.filter((m) => m.role !== "system").slice(-50);
-        if (history.length > 0) {
-          channel.send({
-            type: "broadcast",
-            event: "chat-history",
-            payload: { to: payload.from, messages: history },
-          });
-        }
-      } else if (payload.type === "offer") {
-        const fromId = payload.from as string;
-        let pc = pcsRef.current.get(fromId);
-        if (!pc) pc = createPeerConnection(fromId);
-        await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-        const queued = pendingIceRef.current.get(fromId) || [];
-        for (const cand of queued) {
-          await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-        }
-        pendingIceRef.current.delete(fromId);
-        if (!isHost && localMicStreamRef.current) {
-          localMicStreamRef.current.getAudioTracks().forEach((t) => {
-            const alreadyAdded = pc!.getSenders().some((s) => s.track?.id === t.id);
-            if (!alreadyAdded) pc!.addTrack(t, localMicStreamRef.current!);
-          });
-        }
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        channel.send({
-          type: "broadcast",
-          event: "webrtc-signal",
-          payload: {
-            type: "answer",
-            to: fromId,
-            from: myPeerId,
-            sdp: answer,
-          },
-        });
-      } else if (payload.type === "answer") {
-        const pc = pcsRef.current.get(payload.from);
-        if (pc) {
-          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-          const queued = pendingIceRef.current.get(payload.from) || [];
-          for (const cand of queued) {
-            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      try {
+        if (payload.type === "student-join" && isHost) {
+          await offerToStudent(from);
+          // Late joiners see the recent conversation instead of an empty chat.
+          const history = messagesRef.current.filter((m) => m.role !== "system").slice(-50);
+          if (history.length > 0) {
+            channel.send({
+              type: "broadcast",
+              event: "chat-history",
+              payload: { to: from, messages: history },
+            });
           }
-          pendingIceRef.current.delete(payload.from);
-        }
-      } else if (payload.type === "ice-candidate") {
-        const pc = pcsRef.current.get(payload.from);
-        if (payload.candidate) {
-          if (pc && pc.remoteDescription) {
-            await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
+        } else if (payload.type === "offer" && !isHost) {
+          const sid = payload.sid as string;
+          closePeer("host");
+          const pc = newPc("host", sid);
+          setConnState("connecting");
+          await pc.setRemoteDescription(payload.sdp);
+          await flushIce("host", pc, sid);
+          // Second m-line is the two-way mic channel; attach ours (or silence).
+          const micTx = pc.getTransceivers().filter((t) => t.receiver.track.kind === "audio")[0];
+          if (micTx) {
+            micTx.direction = "sendrecv";
+            await micTx.sender
+              .replaceTrack(localMicStreamRef.current?.getAudioTracks()[0] || null)
+              .catch(() => {});
+            studentMicSenderRef.current = micTx.sender;
+          }
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await sendDescription(pc, "host", sid, "answer");
+        } else if (payload.type === "answer" && isHost) {
+          const pc = pcsRef.current.get(from);
+          if (!pc || sessionIdsRef.current.get(from) !== payload.sid) return; // stale
+          await pc.setRemoteDescription(payload.sdp);
+          await flushIce(from, pc, payload.sid as string);
+        } else if (payload.type === "ice-candidate") {
+          const pc = pcsRef.current.get(from);
+          if (pc && pc.remoteDescription && sessionIdsRef.current.get(from) === payload.sid) {
+            await pc.addIceCandidate(payload.candidate).catch(() => {});
           } else {
-            const list = pendingIceRef.current.get(payload.from) || [];
-            list.push(payload.candidate);
-            pendingIceRef.current.set(payload.from, list);
+            const list = pendingIceRef.current.get(from) || [];
+            list.push({ sid: payload.sid as string, candidate: payload.candidate });
+            pendingIceRef.current.set(from, list.slice(-60));
           }
         }
+      } catch (err) {
+        console.warn("[room] signaling error", payload.type, err);
       }
     });
 
@@ -610,12 +703,13 @@ export default function LiveRoomPage() {
       setParticipants(list);
 
       // Join / hand-raise notices in chat (skip the very first snapshot).
+      const prevMap = prevPresenceRef.current;
       const next = new Map<string, { name: string; hand: boolean }>();
       list.forEach((p) => {
         const cur = { name: p.name || "", hand: Boolean(p.handRaised) };
         next.set(p.peerId, cur);
         if (firstSyncRef.current || p.peerId === myPeerId) return;
-        const prev = prevPresenceRef.current.get(p.peerId);
+        const prev = prevMap.get(p.peerId);
         if (cur.name && !prev?.name) {
           pushSystem(
             p.role === "teacher" ? `${cur.name} (Macalin) ayaa soo galay` : `${cur.name} ayaa soo galay`
@@ -628,30 +722,11 @@ export default function LiveRoomPage() {
       firstSyncRef.current = false;
       prevPresenceRef.current = next;
 
-      // Host updates viewer count in Supabase (guests count as viewers too)
       if (isHost) {
-        for (const p of list) {
-          if (p.role === "student" && !pcsRef.current.has(p.peerId)) {
-            try {
-              const pc = createPeerConnection(p.peerId);
-              syncHostTracksToPeer(pc);
-              const offer = await pc.createOffer();
-              await pc.setLocalDescription(offer);
-              channel.send({
-                type: "broadcast",
-                event: "webrtc-signal",
-                payload: {
-                  type: "offer",
-                  to: p.peerId,
-                  from: "host",
-                  sdp: offer,
-                },
-              });
-            } catch {
-              // ignore
-            }
-          }
-        }
+        // Free links of students who left (only ones we had seen in presence).
+        prevMap.forEach((_, id) => {
+          if (!next.has(id) && pcsRef.current.has(id)) closePeer(id);
+        });
         const studentCount = list.filter((p) => p.role === "student").length;
         if (studentCount > peakViewersRef.current) {
           peakViewersRef.current = studentCount;
@@ -663,6 +738,21 @@ export default function LiveRoomPage() {
             peak_viewers: peakViewersRef.current,
           })
           .eq("id", meetingId);
+      } else {
+        const host = list.find((p) => p.role === "teacher");
+        const present = Boolean(host);
+        setHostPresent(present);
+        setHostVideo(Boolean(host?.video));
+        if (present && !hostPresentRef.current) {
+          // Teacher (re)appeared — e.g. joined after us or reloaded the page.
+          requestJoin(200 + Math.random() * 1000);
+        }
+        if (!present && hostPresentRef.current) {
+          closePeer("host");
+          setHasRemoteVideo(false);
+          setConnState("new");
+        }
+        hostPresentRef.current = present;
       }
     });
 
@@ -670,30 +760,40 @@ export default function LiveRoomPage() {
       if (status === "SUBSCRIBED") {
         subscribedRef.current = true;
         await channel.track(presencePayload());
-
-        if (!isHost) {
-          channel.send({
-            type: "broadcast",
-            event: "webrtc-signal",
-            payload: {
-              type: "student-join",
-              to: "host",
-              from: myPeerId,
-            },
-          });
-        }
+        if (!isHost) requestJoin(0);
       }
     });
 
+    // Student watchdog: if the link is missing, failed or stuck, ask again.
+    const watchdog = isHost
+      ? null
+      : setInterval(() => {
+          if (!hostPresentRef.current) return;
+          const pc = pcsRef.current.get("host");
+          const st = pc?.connectionState;
+          const now = Date.now();
+          if (st === "connected") {
+            badSinceRef.current = null;
+            return;
+          }
+          if (badSinceRef.current === null) badSinceRef.current = now;
+          const stuck = now - badSinceRef.current > 15000;
+          if ((!pc && now - lastJoinAtRef.current > 5000) || st === "failed" || st === "closed" || stuck) {
+            badSinceRef.current = now;
+            requestJoin(0);
+          }
+        }, 3000);
+
     return () => {
+      if (watchdog) clearInterval(watchdog);
       subscribedRef.current = false;
-      pcsRef.current.forEach((pc) => pc.close());
-      pcsRef.current.clear();
+      [...pcsRef.current.keys()].forEach(closePeer);
+      detachAudio("");
       supabase.removeChannel(channel);
     };
     // spawnReaction is stable (only uses setState)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [joined, isHost, meetingId, syncHostTracksToPeer, presencePayload, pushMessage, pushSystem]);
+  }, [joined, isHost, meetingId, presencePayload, pushMessage, pushSystem, attachAudio, detachAudio]);
 
   // Re-announce presence when the name or hand changes — without reconnecting video.
   useEffect(() => {
@@ -747,13 +847,20 @@ export default function LiveRoomPage() {
   }, []);
 
   const unlockAudio = () => {
-    if (!remoteAudioRef.current) return;
-    remoteAudioRef.current.muted = false;
-    remoteAudioRef.current.volume = 1;
-    remoteAudioRef.current
-      .play()
+    const els = [...audioElsRef.current.values()];
+    if (els.length === 0) {
+      setAudioBlocked(false);
+      return;
+    }
+    Promise.all(
+      els.map((el) => {
+        el.muted = false;
+        el.volume = 1;
+        return el.play();
+      })
+    )
       .then(() => setAudioBlocked(false))
-      .catch(() => {});
+      .catch(() => setAudioBlocked(true));
   };
 
   // Guests must pick a name before taking part — open the inline form.
@@ -786,26 +893,13 @@ export default function LiveRoomPage() {
         });
         localMicStreamRef.current = stream;
         setMicOn(true);
-        if (isHost) {
-          await renegotiateAllPeers();
-        } else {
-          const pc = pcsRef.current.get("host");
-          if (pc && channelRef.current) {
-            stream.getAudioTracks().forEach((t) => pc.addTrack(t, stream));
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            channelRef.current.send({
-              type: "broadcast",
-              event: "webrtc-signal",
-              payload: {
-                type: "offer",
-                to: "host",
-                from: peerIdRef.current,
-                sdp: offer,
-              },
-            });
-          }
-        }
+        // Swap the track into the existing mic channel — no renegotiation.
+        if (isHost) applyHostTracks();
+        else
+          studentMicSenderRef.current
+            ?.replaceTrack(stream.getAudioTracks()[0] || null)
+            .catch(() => {});
+        unlockAudio(); // this click is a user gesture
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
         setMediaError(
@@ -818,7 +912,8 @@ export default function LiveRoomPage() {
       localMicStreamRef.current?.getTracks().forEach((t) => t.stop());
       localMicStreamRef.current = null;
       setMicOn(false);
-      if (isHost) await renegotiateAllPeers();
+      if (isHost) applyHostTracks();
+      else studentMicSenderRef.current?.replaceTrack(null).catch(() => {});
     }
   };
 
@@ -841,7 +936,8 @@ export default function LiveRoomPage() {
         }
         localCamStreamRef.current = stream;
         setCamOn(true);
-        await renegotiateAllPeers();
+        applyHostTracks();
+        announce();
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
         setMediaError(
@@ -854,7 +950,8 @@ export default function LiveRoomPage() {
       localCamStreamRef.current?.getTracks().forEach((t) => t.stop());
       localCamStreamRef.current = null;
       setCamOn(false);
-      await renegotiateAllPeers();
+      applyHostTracks();
+      announce();
     }
   };
 
@@ -873,9 +970,11 @@ export default function LiveRoomPage() {
         try {
           stream = await navigator.mediaDevices.getDisplayMedia({
             video: {
-              width: { ideal: 3840 },
-              height: { ideal: 2160 },
-              frameRate: { ideal: 30 },
+              // 1080p keeps text sharp while the teacher's PC can still encode
+              // one copy per student; 4K per student overloaded the uplink.
+              width: { ideal: 1920, max: 1920 },
+              height: { ideal: 1080, max: 1080 },
+              frameRate: { ideal: 20, max: 30 },
             },
             audio: true,
             // Hide this lesson tab from the picker so it can't share itself.
@@ -899,7 +998,8 @@ export default function LiveRoomPage() {
             setScreenOn(false);
             setShowSelfPreview(false);
             setShareSurface("");
-            renegotiateAllPeers();
+            applyHostTracks();
+            announce();
           };
         }
 
@@ -910,7 +1010,8 @@ export default function LiveRoomPage() {
         setShowSelfPreview(false);
         localScreenStreamRef.current = stream;
         setScreenOn(true);
-        await renegotiateAllPeers();
+        applyHostTracks();
+        announce();
       } catch (err) {
         const name = err instanceof Error ? err.name : "";
         if (name !== "AbortError") {
@@ -927,7 +1028,8 @@ export default function LiveRoomPage() {
       setScreenOn(false);
       setShowSelfPreview(false);
       setShareSurface("");
-      await renegotiateAllPeers();
+      applyHostTracks();
+      announce();
     }
   };
 
@@ -1051,12 +1153,33 @@ export default function LiveRoomPage() {
   const raisedCount = participants.filter((p) => p.handRaised).length;
   const showVideo =
     (isHost && ((screenOn && showSelfPreview) || (!screenOn && camOn))) ||
-    (!isHost && hasRemoteVideo);
+    (!isHost && hasRemoteVideo && hostVideo);
+  // What a student sees while there is no picture yet.
+  const studentWait = !hostPresent
+    ? {
+        title: `Waxaa la sugayaa ${meeting.teacher_name}`,
+        body: "Macalinku weli ma soo galin qolka. Bogga ha xirin — si toos ah ayaad ugu xirmaysaa.",
+      }
+    : connState === "failed" || connState === "disconnected"
+    ? {
+        title: "Xiriirka ayaa dib loo samaynayaa…",
+        body: "Internet-ka ayaa go'ay ama daciif ah. Dib ayaa si toos ah loo isku dayayaa.",
+      }
+    : connState !== "connected"
+    ? {
+        title: "Waa lagu xirayaa casharka…",
+        body: "Dhawr ilbiriqsi sug — muuqaalka iyo codka ayaa soo socda.",
+      }
+    : {
+        title: `${meeting.teacher_name} weli ma furin shaashadda`,
+        body: "Codka macalinka waad maqli kartaa. Marka uu furo shaashadda ama kamaradda, halkan ayay ka soo muuqan doontaa.",
+      };
 
   return (
     <div className="room-shell flex h-[100dvh] flex-col overflow-hidden bg-canvas text-ink">
       {/* Hidden audio element for student to hear teacher */}
-      {!isHost && <audio ref={remoteAudioRef} autoPlay playsInline />}
+      {/* Remote audio elements (one per track) are added here */}
+      <div ref={audioBoxRef} className="hidden" aria-hidden />
 
       {/* Top Bar */}
       <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-canvas px-3 sm:px-4">
@@ -1214,21 +1337,21 @@ export default function LiveRoomPage() {
             )}
 
             {/* Waiting placeholder when no video/screen is shared yet */}
-            {((isHost && !screenOn && !camOn) || (!isHost && !hasRemoteVideo)) && (
+            {((isHost && !screenOn && !camOn) || (!isHost && !showVideo)) && (
               <div className="animate-fade-up flex max-w-sm flex-col items-center px-6 text-center">
                 <span className="relative mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-line-strong bg-surface text-ink-2">
                   <MonitorPlay className="h-6 w-6" />
-                  {!isHost && (
+                  {!isHost && connState !== "connected" && (
                     <span className="absolute -right-1 -top-1 h-3 w-3 animate-spin rounded-full border-2 border-line-strong border-t-ink" />
                   )}
                 </span>
                 <h2 className="text-base font-semibold tracking-tight text-ink">
-                  {isHost ? "Diyaar baad tahay" : `Waxaa la sugayaa ${meeting.teacher_name}`}
+                  {isHost ? "Diyaar baad tahay" : studentWait.title}
                 </h2>
                 <p className="mt-1.5 text-sm text-ink-2">
                   {isHost
                     ? "Riix “Share screen” si ardaydu u arkaan shaashaddaada — tayo sare oo nadiif ah."
-                    : "Marka macalinku furo shaashadda ama kamaradda, halkan ayay ka soo muuqanaysaa."}
+                    : studentWait.body}
                 </p>
               </div>
             )}
@@ -1245,7 +1368,7 @@ export default function LiveRoomPage() {
             </div>
 
             {/* Click-to-hear overlay when the browser blocks autoplay sound */}
-            {!isHost && audioBlocked && (
+            {audioBlocked && (
               <button
                 onClick={unlockAudio}
                 className="animate-fade-up absolute bottom-4 left-1/2 flex -translate-x-1/2 cursor-pointer items-center gap-2 rounded-full bg-ink px-4 py-2.5 text-sm font-semibold text-canvas shadow-[0_10px_30px_-8px_rgb(0_0_0/0.9)] hover:bg-white"
